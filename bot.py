@@ -1,6 +1,6 @@
 import asyncio, logging, re, secrets, sqlite3, json
 from html import escape
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from getpass import getpass
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command, CommandStart
@@ -137,9 +137,10 @@ async def home(bot,u,state):
     if not p:
         r=one('SELECT * FROM applications WHERE uid=?',(u,))
         if (not r or not r['nick'] or not r['gid']) and not admin(u): return await form(bot,u,state,'regnick','Напиши игровой ник на русском, например Иван Иванов.')
-        rows=[[('📝 Зарегистрироваться','register')]]
+        ready=bool(r and r['nick'] and r['gid'])
+        rows=[[('🔗 Получить ссылку на вступление','joinlink')]] if ready else [[('📝 Зарегистрироваться','register')]]
         if admin(u): rows.append([('⚙ Админ-панель','admin')])
-        return await screen(bot,u,'🦅 SOKOLENOK\n'+('Заявка на вступление ожидает проверки.\n\n'+join_instructions() if r and r['nick'] and r['gid'] else 'Для доступа заполни профиль.'),rows)
+        return await screen(bot,u,'🦅 SOKOLENOK\n'+('Анкета сохранена. Если ты ещё не в чате, получи ссылку и подай заявку на вступление. Затем дождись решения руководства.' if ready else 'Для доступа заполни профиль.'),rows)
     if not p['nick'] and not admin(u): return await form(bot,u,state,'nick','Укажи игровой ник на русском. Например: Иван Иванов.')
     await screen(bot,u,home_text(p),menu_rows(u),html_mode=True)
 def queue_count():
@@ -261,10 +262,35 @@ async def groupcheck(m:Message,bot:Bot):
     except TelegramAPIError as e: text+='\nОшибка Telegram: '+details(e)[:400]
     await m.answer(text)
 
-def join_instructions():
-    # The original bot saved a link for its configured chat. Never reuse it for another group.
-    link=setting('link','') if str(group())==setting('group','0') else ''
-    return 'Если ты ещё не в общем чате, подай заявку на вступление'+(' по ссылке:\n'+link if link.startswith('https://t.me/') else ' по приглашению семьи.')+'\nЗатем дождись одобрения в боте.'
+def can_get_join_link(u):
+    p=person(u)
+    r=one('SELECT * FROM applications WHERE uid=?',(u,))
+    return bool((p and p['nick'] and p['gid']) or (r and r['nick'] and r['gid']))
+
+async def fresh_join_instructions(bot,u):
+    """Use a new request-only link issued by this bot, never a saved legacy link."""
+    gid=group()
+    if not gid: return 'Группа пока не настроена. Обратись к руководству.',False
+    try:
+        if is_member(await bot.get_chat_member(gid,u)):
+            return 'Ты уже в общем чате. Если анкета ещё на проверке, дождись решения руководства.',True
+        link=await bot.create_chat_invite_link(chat_id=gid,name='SOKOLENOK · вступление',creates_join_request=True,expire_date=datetime.now(timezone.utc)+timedelta(days=1))
+        return '🔗 Вступление в общий чат семьи:\n'+link.invite_link+'\n\nНажми на ссылку и подай заявку на вступление. Ссылка действует 24 часа. Если она перестанет работать, запроси новую через /joinlink. Повторно заполнять анкету не нужно.',True
+    except TelegramAPIError as e:
+        log.warning('Ссылка на вступление для %s: %s',u,details(e))
+        return 'Не удалось создать приглашение. Попробуй ещё раз через /joinlink или обратись к руководству.',False
+
+async def show_join_link(bot,u,state):
+    if not can_get_join_link(u): return await home(bot,u,state)
+    await state.clear()
+    text,ok=await fresh_join_instructions(bot,u)
+    return await screen(bot,u,banner('ВСТУПЛЕНИЕ')+'\n'+text,[[('🔄 Получить новую ссылку','joinlink')],back()])
+
+@router.message(F.chat.type=='private',Command('joinlink'))
+async def joinlink_command(m:Message,state:FSMContext,bot:Bot):
+    await show_join_link(bot,m.from_user.id,state)
+    await drop(bot,m.chat.id,m.message_id)
+
 @router.chat_join_request()
 async def join_req(req:ChatJoinRequest,bot:Bot):
     if req.chat.id!=group():
@@ -293,9 +319,10 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='admin' or d.startswith('a:'):
         if not admin(u): return await home(bot,u,state)
         if parts[1:2] and parts[1] in ('roles','grant','revoke','roleid') and u!=owner(): return await home(bot,u,state)
-    elif d not in ('home','register','nick','submit') and not p: return await home(bot,u,state)
+    elif d not in ('home','register','nick','submit','joinlink') and not p: return await home(bot,u,state)
     if d not in ('submit','a:broadcast','a:offconfirm'): await state.clear()
     if d=='home': return await home(bot,u,state)
+    if d=='joinlink': return await show_join_link(bot,u,state)
     if d in ('nick','register'): return await form(bot,u,state,'nick' if p else 'regnick','Напиши игровой ник на русском, например Иван Иванов.')
     if d=='profile':
         expire_warns()
@@ -409,6 +436,14 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         if not r: return await screen(bot,u,'Заявка уже обработана.',[back('a:queue:0')])
         if not r['nick'] or not r['gid']: return await screen(bot,u,f'⏳ Вступление · Telegram ID {target}\nИгрок ещё не заполнил профиль. После регистрации заявка обновится автоматически.',[[('🔄 Обновить','a:queue:0')],back('a:queue:0')])
         return await screen(bot,u,f"Вступление: {r['nick']} · #{r['gid']}\nЧат приёма: {group()}",[[('Принять',f'a:joinyes:{target}:{r["revision"]}'),('Отклонить',f'a:joinno:{target}:{r["revision"]}')],back('a:queue:0')])
+    if a=='joininvite':
+        target=int(parts[2]); r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]))
+        if not r or not r['nick'] or not r['gid']:
+            return await screen(bot,u,'Анкета не найдена или не заполнена.',[back('a:queue:0')])
+        text,ok=await fresh_join_instructions(bot,target)
+        sent=await safe(bot,target,banner('ВСТУПЛЕНИЕ')+'\n'+text) if ok else None
+        result='✅ Игроку отправлена инструкция. Дождись его заявки в Telegram и повтори приём.' if sent else 'Не удалось отправить приглашение. Попроси игрока открыть /joinlink в боте.'
+        return await screen(bot,u,result,[[('🔄 Повторить приём',f'a:joinyes:{target}:{r["revision"]}')],back('a:queue:0')])
     if a in ('joinyes','joinno'):
         target=int(parts[2]);
         async with lock:
@@ -422,7 +457,9 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                     return await screen(bot,u,'У этого участника другой статик в базе. Проверь профиль.',[back('a:queue:0')])
                 err=await ensure_joined(bot,target)
                 if err:
-                    return await screen(bot,u,err+'\nЗаявка не удалена. Новый профиль не создан; прежние данные сохранены.',[[('🔄 Повторить приём',f'a:joinyes:{target}:{r["revision"]}')],back('a:queue:0')])
+                    missing='hide_requester_missing' in err.lower() or 'request not found' in err.lower() or 'no join request' in err.lower()
+                    hint='\nУ игрока нет активной заявки в Telegram. Отправь новую ссылку и дождись, пока он подаст заявку.' if missing else ''
+                    return await screen(bot,u,err+hint+'\nАнкета сохранена. Новый профиль не создан; прежние данные сохранены.',[[('🔗 Отправить новую ссылку',f'a:joininvite:{target}:{r["revision"]}')],[('🔄 Повторить приём',f'a:joinyes:{target}:{r["revision"]}')],back('a:queue:0')])
                 level=10 if target==owner() else 11 if target==partner() else 1
                 with db:
                     db.execute('INSERT OR IGNORE INTO people(uid,gid,nick,rank,rank_since) VALUES(?,?,?,?,?)',(target,r['gid'],r['nick'],level,now()))
@@ -559,7 +596,7 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
             if person(u): return await home(bot,u,state)
             if by_static(text): return await msg('Этот статик уже привязан. Обратись к руководству.')
             write('INSERT OR REPLACE INTO applications(uid,gid,revision,nick) VALUES(?,?,?,?)',(u,text,secrets.token_hex(4),x['nick']))
-        await state.clear(); await notice_join(bot,u); return await msg('Анкета отправлена руководству.\n\n'+join_instructions(),[back()])
+        await state.clear(); await notice_join(bot,u); instructions,_=await fresh_join_instructions(bot,u); return await msg('Анкета сохранена и отправлена руководству.\n\n'+instructions,[[('🔄 Получить новую ссылку','joinlink')],back()])
     if step=='proof':
         if not p: return await home(bot,u,state)
         if not m.photo: return await msg('Пришли фото или нажми «Отправить».',[[('Отправить','submit')],back()])
@@ -664,7 +701,7 @@ async def main():
     task=None
     try:
         me=await bot.get_me(); log.info('Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
-        await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
+        await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
         if task:
             task.cancel(); await asyncio.gather(task,return_exceptions=True)
