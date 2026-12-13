@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
-from aiogram.types import Message, CallbackQuery, ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
+from aiogram.types import Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from config import *
 from storage import *
@@ -56,25 +56,37 @@ async def safe(bot,u,text,photo=None,rows=None,html_mode=False):
 async def drop(bot,u,mid):
     try: await bot.delete_message(u,mid)
     except TelegramAPIError: pass
-async def screen(bot,u,text,rows,photo=None,html_mode=False):
+menu_locks={}
+admin_panels=set()
+def menu_lock(bot,u):
+    return menu_locks.setdefault((bot.id,u),asyncio.Lock())
+async def screen(bot,u,text,rows,photo=None,html_mode=False,panel=False):
+    key=(bot.id,u)
+    async with menu_lock(bot,u):
+        admin_panels.discard(key)
+        result=await _screen(bot,u,text,rows,photo,html_mode)
+        if panel and result: admin_panels.add(key)
+async def _screen(bot,u,text,rows,photo=None,html_mode=False):
     # Persist one menu per bot account/user. Telegram cannot edit a photo into text.
     old=one('SELECT * FROM menus WHERE bot=? AND uid=?',(bot.id,u)); markup=kb(*rows); text=text if html_mode else text[:4096]
     if old and not photo and not old['media']:
         try:
-            await bot.edit_message_text(text,chat_id=u,message_id=old['mid'],reply_markup=markup,parse_mode='HTML' if html_mode else None); return
+            await bot.edit_message_text(text,chat_id=u,message_id=old['mid'],reply_markup=markup,parse_mode='HTML' if html_mode else None); return True
         except TelegramBadRequest as e:
-            if 'message is not modified' in str(e).lower(): return
+            if 'message is not modified' in str(e).lower(): return True
             log.info('Замена меню: %s',details(e))
     if old and photo and old['media']:
         try:
             from aiogram.types import InputMediaPhoto
-            await bot.edit_message_media(chat_id=u,message_id=old['mid'],media=InputMediaPhoto(media=photo,caption=text if html_mode else text[:1024],parse_mode="HTML" if html_mode else None),reply_markup=markup); return
+            await bot.edit_message_media(chat_id=u,message_id=old['mid'],media=InputMediaPhoto(media=photo,caption=text if html_mode else text[:1024],parse_mode="HTML" if html_mode else None),reply_markup=markup); return True
         except TelegramBadRequest as e:
-            if 'message is not modified' in str(e).lower(): return
+            if 'message is not modified' in str(e).lower(): return True
     m=await safe(bot,u,text,photo,rows,html_mode)
     if m:
         write('INSERT OR REPLACE INTO menus VALUES(?,?,?,?)',(bot.id,u,m.message_id,int(bool(photo))))
         if old: await drop(bot,u,old['mid'])
+        return True
+    return False
 async def form(bot,u,state,step,text,**data):
     await state.clear(); await state.set_state(step); await state.update_data(**data)
     await screen(bot,u,text,[back('admin' if step.startswith('a:') else 'home')])
@@ -89,32 +101,71 @@ async def tag(bot,u,gid):
         elif m.status=='member' or (m.status=='restricted' and m.is_member): await bot.set_chat_member_tag(group(),u,'#'+gid)
         else: return 'Игрок не состоит в чате.'
     except TelegramAPIError as e: return 'Не удалось назначить статик: '+details(e)[:250]
+def is_member(m):
+    return m.status in ('creator','administrator','member') or (m.status=='restricted' and m.is_member)
 async def in_group(bot,u):
     if not group(): return False
-    try:
-        m=await bot.get_chat_member(group(),u); return m.status in ('creator','administrator','member') or (m.status=='restricted' and m.is_member)
+    try: return is_member(await bot.get_chat_member(group(),u))
     except TelegramAPIError: return False
+async def ensure_joined(bot,u):
+    """Never register a person unless Telegram confirms group membership."""
+    gid=group()
+    if not gid: return 'Группа не настроена (GROUP_ID).'
+    try:
+        if is_member(await bot.get_chat_member(gid,u)): return None
+    except TelegramAPIError as e:
+        log.info('Проверка участника %s в %s: %s',u,gid,details(e))
+    try:
+        accepted=await bot.approve_chat_join_request(chat_id=gid,user_id=u)
+        if not accepted: return f'Telegram не подтвердил приём в чат {gid}. Заявка сохранена.'
+    except TelegramAPIError as e:
+        # An administrator may have approved the Telegram request concurrently.
+        try:
+            if is_member(await bot.get_chat_member(gid,u)): return None
+        except TelegramAPIError: pass
+        log.warning('Приём %s в %s: %s',u,gid,details(e))
+        return f'Не удалось принять в чат {gid}: {details(e)[:500]}\nПроверь, что заявка на вступление ещё активна и бот имеет право приглашать участников.'
+    last='Telegram ещё не подтвердил членство.'
+    for delay in (0,.4,1,2):
+        if delay: await asyncio.sleep(delay)
+        try:
+            if is_member(await bot.get_chat_member(gid,u)): return None
+        except TelegramAPIError as e: last=details(e)[:500]
+    return f'Приём запрошен, но членство в чате {gid} не подтверждено: {last}\nПовтори проверку через эту заявку.'
 async def home(bot,u,state):
     await state.clear(); p=person(u)
     if not p:
         r=one('SELECT * FROM applications WHERE uid=?',(u,))
-        if not r and not admin(u): return await form(bot,u,state,'regnick','Напиши игровой ник на русском, например Иван Иванов.')
+        if (not r or not r['nick'] or not r['gid']) and not admin(u): return await form(bot,u,state,'regnick','Напиши игровой ник на русском, например Иван Иванов.')
         rows=[[('📝 Зарегистрироваться','register')]]
         if admin(u): rows.append([('⚙ Админ-панель','admin')])
-        return await screen(bot,u,'🦅 SOKOLENOK\n'+('Заявка на вступление ожидает проверки.' if r else 'Для доступа заполни профиль.'),rows)
+        return await screen(bot,u,'🦅 SOKOLENOK\n'+('Заявка на вступление ожидает проверки.\n\n'+join_instructions() if r and r['nick'] and r['gid'] else 'Для доступа заполни профиль.'),rows)
     if not p['nick'] and not admin(u): return await form(bot,u,state,'nick','Укажи игровой ник на русском. Например: Иван Иванов.')
     await screen(bot,u,home_text(p),menu_rows(u),html_mode=True)
-async def tell_admins(bot,text,rows=None):
-    return sum(bool(x) for x in await asyncio.gather(*(safe(bot,u,text,rows=rows) for u in admins())))
+def queue_count():
+    return one("SELECT (SELECT count(*) FROM cases WHERE status='pending') + (SELECT count(*) FROM applications) AS n")['n']
+async def refresh_admin_panels(bot):
+    # Only edit existing administration keyboards; never send a new message.
+    for key in tuple(admin_panels):
+        bid,u=key
+        if bid!=bot.id: continue
+        async with menu_lock(bot,u):
+            if key not in admin_panels or not admin(u):
+                admin_panels.discard(key); continue
+            old=one('SELECT * FROM menus WHERE bot=? AND uid=?',(bot.id,u))
+            if not old or old['media']:
+                admin_panels.discard(key); continue
+            try:
+                await bot.edit_message_reply_markup(chat_id=u,message_id=old['mid'],reply_markup=kb(*admin_rows(u)))
+            except TelegramBadRequest as e:
+                if 'message is not modified' not in str(e).lower():
+                    admin_panels.discard(key); log.info('Счётчик заявок: %s',details(e))
+            except TelegramAPIError as e:
+                log.info('Счётчик заявок: %s',details(e))
 async def notice_case(bot,cid):
-    r=one('SELECT * FROM cases WHERE id=?',(cid,)); p=person(r['uid']); text=f"📥 Заявка №{cid} · {KINDS.get(r['kind'],r['kind'])}\n{name(p)}\n{r['body']}"
-    photos=json.loads(r['photos']); rows=[[('Открыть заявку',f'a:case:{cid}')]]
-    if photos:
-        for a in admins(): await safe(bot,a,text,photos[0]['file'],rows)
-    else: await tell_admins(bot,text[:4000],rows)
+    await refresh_admin_panels(bot)
 async def notice_join(bot,u):
-    r=one('SELECT * FROM applications WHERE uid=?',(u,))
-    await tell_admins(bot,f"🆕 Вступление\n{r['nick']} · #{r['gid']}\nTelegram ID: {u}",[[('Открыть',f'a:join:{u}:{r["revision"]}')]])
+    await refresh_admin_panels(bot)
 def home_text(p):
     if not p: return '<b>🦅 SOKOLENOK</b>\n'+LINE+'\nДобро пожаловать!'
     return (f'<b>🦅 SOKOLENOK | ГЛАВНОЕ МЕНЮ</b>\n<i>{MOTTO}</i>\n{LINE}\n'
@@ -151,10 +202,13 @@ async def list_people(bot,u,mode,page=0):
     if page: nav.append(('◀',f'a:list:{mode}:{page-1}'))
     if one('SELECT 1 FROM people LIMIT 1 OFFSET ?',((page+1)*PAGE_SIZE,)): nav.append(('▶',f'a:list:{mode}:{page+1}'))
     await screen(bot,u,'Выбери участника:',rows+[nav,[('🔎 По статику / Telegram ID',f'a:search:{mode}')],back('admin')])
-async def admin_home(bot,u):
-    rows=[[('👥 Участники','a:list:view:0'),('📥 Заявки','a:queue:0')],[('⚠ Выдать наказание','a:list:fine:0'),('💰 Выплаты','a:list:payout:0')],[('📢 Объявление','a:news'),('📝 Редактировать разделы','a:info')],[('🔍 Сверка состава','a:roster'),('🏷 Обновить статики','a:tags')]]
+def admin_rows(u):
+    rows=[[('👥 Участники','a:list:view:0'),(f'📥 Заявки ({queue_count()})','a:queue:0')],[('⚠ Выдать наказание','a:list:fine:0'),('💰 Выплаты','a:list:payout:0')],[('📢 Объявление','a:news'),('📝 Редактировать разделы','a:info')],[('🔍 Сверка состава','a:roster'),('🏷 Обновить статики','a:tags')]]
     if u==owner(): rows.append([('🔑 Управление админами','a:roles')])
-    await screen(bot,u,banner('УПРАВЛЕНИЕ СЕМЬЁЙ')+'\n⚙ Панель руководства\nВыбери действие.',rows+[back()])
+    return rows+[back()]
+async def admin_home(bot,u):
+    await screen(bot,u,banner('УПРАВЛЕНИЕ СЕМЬЁЙ')+'\n⚙ Панель руководства\nВыбери действие.',admin_rows(u),panel=True)
+    await refresh_admin_panels(bot)
 async def admin_person(bot,u,state,mode,target):
     p=person(target)
     if not p: return await screen(bot,u,'Участник не найден.',[back('admin')])
@@ -188,6 +242,7 @@ async def decision(bot,u,cid,yes,reason=''):
     await safe(bot,r['uid'],msg+('\nПричина: '+reason if reason else ''))
     if yes and r['kind']=='reward':
         for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)): await safe(bot,split['uid'],f'Начислено {rub(split["amount"])} по заявке #{cid}.')
+    await refresh_admin_panels(bot)
     return msg
 @router.message(F.chat.type=='private',CommandStart())
 @router.message(F.chat.type=='private',Command('menu','cancel'))
@@ -195,11 +250,43 @@ async def start(m:Message,state:FSMContext,bot:Bot):
     await home(bot,m.from_user.id,state); await drop(bot,m.chat.id,m.message_id)
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('chatid'))
 async def chatid(m:Message): await m.answer(f'ID чата: {m.chat.id}')
+@router.message(F.chat.type.in_({'group','supergroup'}),Command('groupcheck'))
+async def groupcheck(m:Message,bot:Bot):
+    if not m.from_user or not founder(m.from_user.id): return
+    actual=m.chat.id; configured=group()
+    text=f'Текущий чат: {actual}\nНастроенный чат: {configured}\n' + ('✅ ID совпадают.' if actual==configured else '❌ ID не совпадают. Исправь GROUP_ID в настройках хостинга.')
+    try:
+        me=await bot.get_chat_member(actual,bot.id)
+        text+=f'\nСтатус бота: {me.status}\nПриём участников: '+('✅' if getattr(me,'can_invite_users',False) or me.status=='creator' else '❌')+'\nУстановка статиков: '+('✅' if getattr(me,'can_manage_tags',False) or me.status=='creator' else '❌')
+    except TelegramAPIError as e: text+='\nОшибка Telegram: '+details(e)[:400]
+    await m.answer(text)
+
+def join_instructions():
+    # The original bot saved a link for its configured chat. Never reuse it for another group.
+    link=setting('link','') if str(group())==setting('group','0') else ''
+    return 'Если ты ещё не в общем чате, подай заявку на вступление'+(' по ссылке:\n'+link if link.startswith('https://t.me/') else ' по приглашению семьи.')+'\nЗатем дождись одобрения в боте.'
 @router.chat_join_request()
 async def join_req(req:ChatJoinRequest,bot:Bot):
-    if req.chat.id==group():
-        if one('SELECT 1 FROM applications WHERE uid=?',(req.from_user.id,)): await notice_join(bot,req.from_user.id)
-        else: await tell_admins(bot,f'Заявка в чат от Telegram ID {req.from_user.id}. Игроку нужно заполнить профиль в боте.')
+    if req.chat.id!=group():
+        log.warning('Заявка получена из чата %s, настроен %s',req.chat.id,group()); return
+    u=req.from_user.id; p=person(u)
+    async with lock:
+        write('INSERT OR IGNORE INTO applications(uid,gid,revision,nick) VALUES(?,?,?,?)',(u,p['gid'] if p else '',secrets.token_hex(4),p['nick'] if p else ''))
+        r=one('SELECT * FROM applications WHERE uid=?',(u,))
+    await notice_join(bot,u)
+    if not r['nick'] or not r['gid']:
+        # Telegram grants temporary contact through user_chat_id for a join request.
+        await safe(bot,req.user_chat_id,banner('ДОБРО ПОЖАЛОВАТЬ')+'\nДля вступления в семью заполни игровой ник и статик. Нажми /start в этом боте. После заполнения дождись решения руководства.')
+@router.chat_member()
+async def member_changed(event:ChatMemberUpdated,bot:Bot):
+    if event.chat.id!=group() or not is_member(event.new_chat_member) or is_member(event.old_chat_member): return
+    u=event.new_chat_member.user.id
+    async with lock:
+        p=person(u)
+        # A manual Telegram approval never approves an unreviewed family profile.
+        if p and not one('SELECT 1 FROM applications WHERE uid=?',(u,)):
+            err=await tag(bot,u,p['gid'])
+            if err: log.info('Статик после вступления %s: %s',u,err)
 @router.callback_query(F.message.chat.type=='private')
 async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':'); await c.answer()
@@ -306,10 +393,10 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         else: write('INSERT INTO positions VALUES(?,?,?)',(target,title,now())); msg='Назначена должность: '
         audit(u,msg+title+f' {target}'); await safe(bot,target,banner('НАЗНАЧЕНИЕ')+'\n'+msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target))); return await screen(bot,u,msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target)),[back(f'a:pos:{target}')])
     if a=='queue':
-        page=int(parts[2]); rs=allrows("SELECT * FROM cases WHERE status='pending' ORDER BY id LIMIT 8 OFFSET ?",(page*8,)); apps=allrows('SELECT * FROM applications ORDER BY uid LIMIT 8 OFFSET ?',(page*8,)); rows=[[(f"#{r['id']} {KINDS.get(r['kind'])} · {name(person(r['uid']))}",f'a:case:{r["id"]}')] for r in rs]+[[(f"Вступление · {r['nick']} #{r['gid']}",f'a:join:{r["uid"]}:{r["revision"]}')] for r in apps]; nav=[]
+        page=int(parts[2]); rs=allrows("SELECT * FROM cases WHERE status='pending' ORDER BY id LIMIT 8 OFFSET ?",(page*8,)); apps=allrows("SELECT * FROM applications ORDER BY (nick='' OR gid=''),uid LIMIT 8 OFFSET ?",(page*8,)); rows=[[(f"#{r['id']} {KINDS.get(r['kind'])} · {name(person(r['uid']))}",f'a:case:{r["id"]}')] for r in rs]+[[(f"Вступление · {r['nick']} #{r['gid']}" if r['nick'] and r['gid'] else f"⏳ Вступление · ID {r['uid']} (без профиля)",f'a:join:{r["uid"]}:{r["revision"]}')] for r in apps]; nav=[]
         if page: nav.append(('◀',f'a:queue:{page-1}'))
         if len(rs)==8 or len(apps)==8: nav.append(('▶',f'a:queue:{page+1}'))
-        return await screen(bot,u,'📥 Заявки на проверке',rows+[nav,back('admin')])
+        return await screen(bot,u,f'📥 Заявки на проверке: {queue_count()}'+('\nПока нет заявок.' if not rows else ''),rows+[nav,[('🔄 Обновить',f'a:queue:{page}')],back('admin')])
     if a=='case': return await case_view(bot,u,int(parts[2]))
     if a=='proof':
         cid=int(parts[2]); r=one('SELECT * FROM cases WHERE id=?',(cid,)); ph=json.loads(r['photos'])[int(parts[3])]; return await screen(bot,u,f'Подтверждение заявки #{cid}',[back(f'a:case:{cid}')],ph['file'])
@@ -320,25 +407,45 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if a=='join':
         target=int(parts[2]); r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]));
         if not r: return await screen(bot,u,'Заявка уже обработана.',[back('a:queue:0')])
-        return await screen(bot,u,f"Вступление: {r['nick']} · #{r['gid']}",[[('Принять',f'a:joinyes:{target}:{r["revision"]}'),('Отклонить',f'a:joinno:{target}:{r["revision"]}')],back('a:queue:0')])
+        if not r['nick'] or not r['gid']: return await screen(bot,u,f'⏳ Вступление · Telegram ID {target}\nИгрок ещё не заполнил профиль. После регистрации заявка обновится автоматически.',[[('🔄 Обновить','a:queue:0')],back('a:queue:0')])
+        return await screen(bot,u,f"Вступление: {r['nick']} · #{r['gid']}\nЧат приёма: {group()}",[[('Принять',f'a:joinyes:{target}:{r["revision"]}'),('Отклонить',f'a:joinno:{target}:{r["revision"]}')],back('a:queue:0')])
     if a in ('joinyes','joinno'):
         target=int(parts[2]);
         async with lock:
             r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]))
             if not r: return await screen(bot,u,'Уже обработано.',[back('a:queue:0')])
             if a=='joinyes':
-                if not r['nick']: return await screen(bot,u,'Игроку необходимо заполнить ник.',[back('a:queue:0')])
+                if not r['nick'] or not r['gid']: return await screen(bot,u,'Игроку необходимо заполнить профиль.',[back('a:queue:0')])
                 if by_static(r['gid']) and by_static(r['gid'])['uid']!=target: return await screen(bot,u,'Статик занят.',[back('a:queue:0')])
-                if group():
-                    try: await bot.approve_chat_join_request(group(),target)
-                    except TelegramAPIError as e: log.info('Приём в чат: %s',details(e))
+                existing=person(target)
+                if existing and existing['gid']!=r['gid']:
+                    return await screen(bot,u,'У этого участника другой статик в базе. Проверь профиль.',[back('a:queue:0')])
+                err=await ensure_joined(bot,target)
+                if err:
+                    return await screen(bot,u,err+'\nЗаявка не удалена. Новый профиль не создан; прежние данные сохранены.',[[('🔄 Повторить приём',f'a:joinyes:{target}:{r["revision"]}')],back('a:queue:0')])
                 level=10 if target==owner() else 11 if target==partner() else 1
-                write('INSERT OR IGNORE INTO people(uid,gid,nick,rank,rank_since) VALUES(?,?,?,?,?)',(target,r['gid'],r['nick'],level,now()));
-                if founder(target): write('INSERT OR IGNORE INTO positions VALUES(?,?,?)',(target,'Отец' if target==owner() else 'Бог',now()))
-                err=await tag(bot,target,r['gid']); await safe(bot,target,'Твоя заявка принята! Открой /start.');
-            else: await safe(bot,target,'Заявка отклонена.'); err=None
-            write('DELETE FROM applications WHERE uid=?',(target,)); audit(u,f'{a} {target}')
-        return await screen(bot,u,'Готово.'+('\n'+err if err else ''),[back('a:queue:0')])
+                with db:
+                    db.execute('INSERT OR IGNORE INTO people(uid,gid,nick,rank,rank_since) VALUES(?,?,?,?,?)',(target,r['gid'],r['nick'],level,now()))
+                    db.execute("UPDATE people SET nick=? WHERE uid=? AND nick=''",(r['nick'],target))
+                    if founder(target): db.execute('INSERT OR IGNORE INTO positions VALUES(?,?,?)',(target,'Отец' if target==owner() else 'Бог',now()))
+                    db.execute('DELETE FROM applications WHERE uid=? AND revision=?',(target,r['revision']))
+                audit(u,f'{a} {target}')
+                err=await tag(bot,target,r['gid'])
+                await safe(bot,target,'🦅 Твоя заявка принята! Добро пожаловать в SOKOLENOK. Открой /start.')
+                result='✅ Игрок принят в чат и зарегистрирован.'
+                if err: result+='\n⚠ Статик не установлен: '+err+'\nПовтори через «Обновить статики».'
+            else:
+                if not group(): return await screen(bot,u,'Группа не настроена.',[back('a:queue:0')])
+                if not await in_group(bot,target):
+                    try: await bot.decline_chat_join_request(chat_id=group(),user_id=target)
+                    except TelegramAPIError as e:
+                        # No pending Telegram request is a valid state for an application sent in private first.
+                        if not any(t in str(e).lower() for t in ('hide_requester_missing','request not found','no join request','user_already_participant')):
+                            return await screen(bot,u,'Не удалось отклонить заявку в Telegram: '+details(e)[:500],[back('a:queue:0')])
+                write('DELETE FROM applications WHERE uid=? AND revision=?',(target,r['revision'])); audit(u,f'{a} {target}')
+                await safe(bot,target,'Заявка отклонена.'); result='Заявка отклонена.'
+        await refresh_admin_panels(bot)
+        return await screen(bot,u,result,[back('a:queue:0')])
     if a=='off':
         target=int(parts[2]); i=int(parts[3]); t,amount,w=OFFENSES[i];
         if amount<0: return await form(bot,u,state,'a:offamount',f'{t}\nВведи сумму '+('до 100 000 ₽' if amount==-100000 else 'фактического ущерба'),target=target,off=i)
@@ -442,13 +549,17 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
     if step in ('nick','regnick'):
         if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+)*',text) or not 2<=len(text)<=60: return await msg('Ник должен быть на русском, без подчёркиваний. Например: Иван Иванов.')
         if step=='nick' and p:
-            write('UPDATE people SET nick=? WHERE uid=?',(text,u)); write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,u)); await home(bot,u,state); return await drop(bot,u,m.message_id)
+            write('UPDATE people SET nick=? WHERE uid=?',(text,u)); write('UPDATE applications SET nick=?,gid=? WHERE uid=?',(text,p['gid'],u)); write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,u)); await home(bot,u,state); await refresh_admin_panels(bot); return await drop(bot,u,m.message_id)
         await form(bot,u,state,'regstatic','Введи игровой статик (только цифры).',nick=text); return await drop(bot,u,m.message_id)
     if step=='regstatic':
         if not re.fullmatch(r'[0-9]{1,14}',text): return await msg('Статик — только цифры.')
         if by_static(text): return await msg('Этот статик уже привязан. Обратись к руководству.')
         if person(u): return await home(bot,u,state)
-        write('INSERT OR REPLACE INTO applications(uid,gid,revision,nick) VALUES(?,?,?,?)',(u,text,secrets.token_hex(4),x['nick'])); await state.clear(); await notice_join(bot,u); return await msg('Заявка на вступление отправлена.',[back()])
+        async with lock:
+            if person(u): return await home(bot,u,state)
+            if by_static(text): return await msg('Этот статик уже привязан. Обратись к руководству.')
+            write('INSERT OR REPLACE INTO applications(uid,gid,revision,nick) VALUES(?,?,?,?)',(u,text,secrets.token_hex(4),x['nick']))
+        await state.clear(); await notice_join(bot,u); return await msg('Анкета отправлена руководству.\n\n'+join_instructions(),[back()])
     if step=='proof':
         if not p: return await home(bot,u,state)
         if not m.photo: return await msg('Пришли фото или нажми «Отправить».',[[('Отправить','submit')],back()])
