@@ -40,6 +40,10 @@ LABELS = {'charter': ('📜 Устав семьи',
                 'r5': '📋 Что засчитывается как задание?',
                 'r6': '📌 Правила повышений'})}
 
+# Discord семьи; текст можно изменить через админ-панель.
+LABELS['discord'] = ('🎙 Discord семьи', {'discord1': 'Присоединиться к Discord'})
+TEXTS = {**TEXTS, 'discord1': "🦅 **SOKOLENOK | DISCORD**\n━━━━━━━━━━━━━━━━━━\nОбщий голосовой сервер семьи. Заходи, чтобы общаться, собираться на контракты и совместные активности.\n\n🔗 **Приглашение:**\nhttps://discord.gg/qejRrWDkPY\n━━━━━━━━━━━━━━━━━━\n*Вместе — сильнее.*"}
+
 SECTIONS = {group:(title,{key:(label,TEXTS[key]) for key,label in chapters.items()}) for group,(title,chapters) in LABELS.items()}
 CHAPTERS = {key:(group,title,body) for group,(_,chapters) in SECTIONS.items() for key,(title,body) in chapters.items()}
 
