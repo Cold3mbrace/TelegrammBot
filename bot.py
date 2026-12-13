@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRet
 from config import *
 from storage import *
 from content import *
+from ux import *
 
 router=Router(); log=logging.getLogger('sokolenok'); lock=asyncio.Lock()
 KINDS={'promotion':'Повышение','payment':'Оплата штрафа','appeal':'Жалоба','delay':'Отсрочка','leave':'Отгул','idea':'Предложение','reward':'Вознаграждение','salary':'Отчёт за неделю','referral':'Приглашение'}
@@ -44,6 +45,7 @@ def back(d='home'): return [('◀ Назад',d)]
 def details(e): return re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}','[TOKEN]',str(e))
 def menu_rows(u):
     rows=[[('👤 Личный кабинет','profile')],[('📈 Достижения и повышения','achievements')],[('⚖ Варны и штрафы','fines'),('💰 Оплата труда','salary')],[('🏖 Отгулы','leave'),('💡 Предложения','idea')],[('📚 Информация о семье','info')]]
+    rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
     if admin(u): rows.append([('⚙ Админ-панель','admin')])
     return rows
 async def safe(bot,u,text,photo=None,rows=None,html_mode=False):
@@ -55,17 +57,73 @@ async def safe(bot,u,text,photo=None,rows=None,html_mode=False):
         except TelegramAPIError as e: log.warning('Доставка %s: %s',u,details(e)); return None
 async def drop(bot,u,mid):
     try: await bot.delete_message(u,mid)
-    except TelegramAPIError: pass
+    except TelegramAPIError:
+        # Telegram may refuse deletion of messages older than 48h; remove stale buttons if possible.
+        try: await bot.edit_message_reply_markup(chat_id=u,message_id=mid,reply_markup=None)
+        except TelegramAPIError: pass
+notice_locks={}
+async def refresh_notice(bot,u):
+    async with notice_locks.setdefault((bot.id,u),asyncio.Lock()):
+        n=unread(u); old=one('SELECT mid FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
+        if not n:
+            if old:
+                await drop(bot,u,old['mid']); write('DELETE FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
+            return True
+        latest=one('SELECT body,photo FROM inbox WHERE uid=? AND read_at IS NULL ORDER BY id DESC LIMIT 1',(u,))
+        text=banner('УВЕДОМЛЕНИЯ')+f'\nНепрочитанных: {n}\n\n'+latest['body'][:650]+('\n📎 Есть вложение' if latest['photo'] else '')
+        if len(latest['body'])>650: text+='…'
+        rows=[[('📬 Открыть уведомления','inbox:0')]]
+        if old:
+            try:
+                await bot.edit_message_text(text,chat_id=u,message_id=old['mid'],reply_markup=kb(*rows)); return True
+            except TelegramBadRequest as e:
+                if 'message is not modified' in str(e).lower(): return True
+                if not any(t in str(e).lower() for t in ('message to edit not found',"message can't be edited",'message_id_invalid')): return False
+            except TelegramAPIError: return False
+        m=await safe(bot,u,text,rows=rows)
+        if m:
+            write('INSERT OR REPLACE INTO inbox_cards VALUES(?,?,?)',(bot.id,u,m.message_id))
+            if old: await drop(bot,u,old['mid'])
+        return bool(m)
+async def notify(bot,u,text,photo=None):
+    add_notice(u,text,photo)
+    result=await refresh_notice(bot,u)
+    key=(bot.id,u)
+    async with menu_lock(bot,u):
+        if key in home_panels and person(u):
+            old=one('SELECT mid FROM menus WHERE bot=? AND uid=?',(bot.id,u))
+            if old:
+                try: await bot.edit_message_reply_markup(chat_id=u,message_id=old['mid'],reply_markup=kb(*menu_rows(u)))
+                except TelegramAPIError: pass
+    return result
+async def inbox_view(bot,u,page=0):
+    total=one('SELECT count(*) n FROM inbox WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
+    rs=allrows('SELECT * FROM inbox WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE))
+    rows=[[(('🔵 ' if not r['read_at'] else '✓ ')+r['body'].replace('\n',' ')[:65],f'inote:{r["id"]}:{page}')] for r in rs]
+    nav=[]
+    if page: nav.append(('◀',f'inbox:{page-1}'))
+    if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'inbox:{page+1}'))
+    if unread(u): rows.append([('✓ Прочитать все','ireadall')])
+    await screen(bot,u,banner('УВЕДОМЛЕНИЯ')+f'\nНовых: {unread(u)} · Всего: {total}'+('\nПока пусто.' if not total else ''),rows+[nav,back()])
+async def notice_view(bot,u,nid,page):
+    r=read_notice(u,nid)
+    if not r: return await inbox_view(bot,u,page)
+    await refresh_notice(bot,u)
+    rows=[back(f'inbox:{page}')]
+    if r['photo']: rows.insert(0,[('📎 Фото',f'iphoto:{nid}:{page}')])
+    await screen(bot,u,r['body'],rows)
 menu_locks={}
 admin_panels=set()
+home_panels=set()
 def menu_lock(bot,u):
     return menu_locks.setdefault((bot.id,u),asyncio.Lock())
 async def screen(bot,u,text,rows,photo=None,html_mode=False,panel=False):
     key=(bot.id,u)
     async with menu_lock(bot,u):
-        admin_panels.discard(key)
+        admin_panels.discard(key); home_panels.discard(key)
         result=await _screen(bot,u,text,rows,photo,html_mode)
         if panel and result: admin_panels.add(key)
+        if result and text.startswith("<b>🦅 SOKOLENOK | ГЛАВНОЕ МЕНЮ</b>"): home_panels.add(key)
 async def _screen(bot,u,text,rows,photo=None,html_mode=False):
     # Persist one menu per bot account/user. Telegram cannot edit a photo into text.
     old=one('SELECT * FROM menus WHERE bot=? AND uid=?',(bot.id,u)); markup=kb(*rows); text=text if html_mode else text[:4096]
@@ -75,6 +133,7 @@ async def _screen(bot,u,text,rows,photo=None,html_mode=False):
         except TelegramBadRequest as e:
             if 'message is not modified' in str(e).lower(): return True
             log.info('Замена меню: %s',details(e))
+            if not any(t in str(e).lower() for t in ('message to edit not found',"message can't be edited",'message_id_invalid')): raise
     if old and photo and old['media']:
         try:
             from aiogram.types import InputMediaPhoto
@@ -87,9 +146,17 @@ async def _screen(bot,u,text,rows,photo=None,html_mode=False):
         if old: await drop(bot,u,old['mid'])
         return True
     return False
+def form_back(step,data):
+    if data.get('return_to'): return data['return_to']
+    if step.startswith('a:'): return 'admin'
+    if step.startswith('leave:') or step=='case:leave': return 'leave'
+    if step in ('contract','proof'): return {'payment':'fines','appeal':'fines','delay':'fines','salary':'salary','referral':'salary','leave':'leave','idea':'idea'}.get(data.get('kind'),'achievements')
+    if step.startswith('case:'): return {'appeal':'fines','delay':'fines','salary':'salary','referral':'salary','idea':'idea'}.get(step[5:],'home')
+    return 'home'
 async def form(bot,u,state,step,text,**data):
-    await state.clear(); await state.set_state(step); await state.update_data(**data)
-    await screen(bot,u,text,[back('admin' if step.startswith('a:') else 'home')])
+    dest=form_back(step,data)
+    await state.clear(); await state.set_state(step); await state.update_data(**{**data, "_return":dest, "_prompt":text})
+    await screen(bot,u,text,[back(dest)])
 async def tag(bot,u,gid):
     if not group(): return 'Группа не настроена.'
     try:
@@ -139,6 +206,7 @@ async def home(bot,u,state):
         if (not r or not r['nick'] or not r['gid']) and not admin(u): return await form(bot,u,state,'regnick','Напиши игровой ник на русском, например Иван Иванов.')
         ready=bool(r and r['nick'] and r['gid'])
         rows=[[('🔗 Получить ссылку на вступление','joinlink')]] if ready else [[('📝 Зарегистрироваться','register')]]
+        if unread(u): rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
         if admin(u): rows.append([('⚙ Админ-панель','admin')])
         return await screen(bot,u,'🦅 SOKOLENOK\n'+('Анкета сохранена. Если ты ещё не в чате, получи ссылку и подай заявку на вступление. Затем дождись решения руководства.' if ready else 'Для доступа заполни профиль.'),rows)
     if not p['nick'] and not admin(u): return await form(bot,u,state,'nick','Укажи игровой ник на русском. Например: Иван Иванов.')
@@ -181,8 +249,65 @@ def profile_text(p):
             f'🆔 Статик: <b>#{escape(str(p["gid"]))}</b>\n\n'
             f'🦅 Должность: <b>{escape(pos)}</b>\n'
             f'🎖 Уровень семьи: <b>{p["rank"]} из 11</b>\n\n'
-            f'⚖️ Выговоры: <b>{w}/3</b>\n💰 Задолженность: <b>{rub(debt)}</b>\n{LINE}\n'
+            f'⚖️ Выговоры: <b>{w}/3</b>\n💰 Задолженность: <b>{rub(debt)}</b>\n{escape(leave_summary(u))}\n{LINE}\n'
             f'<i>{MOTTO}</i>')
+def leave_buttons(rs,prefix):
+    return [[(f'{leave_status(r)} · {name(person(r["uid"])) if prefix.startswith("a:") else "№"+str(r["id"])}',f'{prefix}:{r["id"]}')] for r in rs]
+async def leave_home(bot,u,notice=''):
+    rs=leave_rows(u); counts={m:len(leave_rows(u,m)) for m in ('active','upcoming','pending','unknown','history')}
+    await screen(bot,u,banner('ОТГУЛЫ')+'\n'+(notice+'\n\n' if notice else '')+leave_summary(u)+f'\nНа проверке: {counts["pending"]} · Запланировано: {counts["upcoming"]}',[[('➕ Оформить отгул','leave:new')],[('📅 Мои отгулы','leave:list:0')],back()])
+async def leave_list(bot,u,mode='all',page=0,admin_mode=False,notice=''):
+    rs=leave_rows(None if admin_mode else u,mode); page=max(0,min(page,max(0,(len(rs)-1)//PAGE_SIZE))); prefix='a:leavelist:'+mode if admin_mode else 'leave:list'; items=rs[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
+    rows=leave_buttons(items,'a:leaveview' if admin_mode else 'leave:view'); nav=[]
+    if page: nav.append(('◀',f'{prefix}:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(rs): nav.append(('▶',f'{prefix}:{page+1}'))
+    text=banner('РЕЕСТР ОТГУЛОВ' if admin_mode else 'МОИ ОТГУЛЫ')+f'\nВсего: {len(rs)}'+('\n'+notice if notice else '')
+    if not items: text+='\nНет записей.'
+    else:
+        text+='\n\n'+'\n'.join(f'{name(person(r["uid"])) if admin_mode else "№"+str(r["id"])} · {period_label(r)} · {leave_status(r)}' for r in items)
+    await screen(bot,u,text,rows+[nav,back('a:leaves' if admin_mode else 'leave')])
+async def admin_leaves(bot,u):
+    opts=[('🏖 Сейчас на отгуле','active'),('📅 Запланированы','upcoming'),('⏳ На проверке','pending'),('⚠ Уточнить даты','unknown'),('📂 История','history')]
+    await screen(bot,u,banner('ОТГУЛЫ СОСТАВА')+'\nПериоды учитываются автоматически. Открой запись для управления.',[[(f'{t} ({len(leave_rows(None,k))})',f'a:leavelist:{k}:0')] for t,k in opts]+[back('admin')])
+async def leave_detail(bot,u,cid,admin_mode=False):
+    r=next((x for x in leave_rows(None if admin_mode else u) if x['id']==cid),None)
+    dest='a:leaves' if admin_mode else 'leave:list:0'
+    if not r: return await screen(bot,u,'Отгул не найден.',[back(dest)])
+    rows=[]; status=leave_status(r)
+    if admin_mode and r['status']=='pending': rows.append([('Рассмотреть',f'a:case:{cid}')])
+    if r['status']=='pending' or (r['status']=='approved' and not r['ended_at'] and (not r['end_date'] or r['end_date']>=today().isoformat())):
+        if admin_mode: rows.append([('✏ Уточнить даты',f'a:leavedates:{cid}')])
+        rows.append([('Отозвать' if r['status']=='pending' else 'Завершить досрочно',f'{"a:leaveendask" if admin_mode else "leave:endask"}:{cid}')])
+    await screen(bot,u,banner('ОТГУЛ')+f'\n{name(person(r["uid"]))}\n{status}\n📅 {period_label(r)}\n\nПричина: {r["body"]}'+('\nРешение: '+r['decision'] if r['decision'] else ''),rows+[back(dest)])
+async def discipline_home(bot,u):
+    fines=one("SELECT count(*) n,coalesce(sum(amount),0) s FROM fines WHERE status IN ('active','checking')")
+    w=one('SELECT count(*) n FROM warns WHERE removed IS NULL')['n']; expire_warns(); w=one('SELECT count(*) n FROM warns WHERE removed IS NULL')['n']
+    await screen(bot,u,banner('ДИСЦИПЛИНА')+f'\nАктивных штрафов: {fines["n"]} · {rub(fines["s"])}\nВыговоров: {w}',[[('➕ Выдать наказание','a:list:fine:0')],[('💸 Активные штрафы','a:finelist:all:0')],[('⚠ Активные выговоры','a:warnlist:all:0')],[('📂 История штрафов','a:finelist:history:0')],back('admin')])
+async def fine_list(bot,u,scope,page=0,notice=''):
+    where="status IN ('active','checking')"; args=[]; dest='a:discipline'
+    if scope=='history': where="status NOT IN ('active','checking')"
+    elif scope!='all': where+=' AND uid=?'; args.append(int(scope)); dest=f'a:person:view:{scope}'
+    total=one('SELECT count(*) n FROM fines WHERE '+where,tuple(args))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
+    rs=allrows('SELECT * FROM fines WHERE '+where+' ORDER BY id DESC LIMIT ? OFFSET ?',tuple(args+[PAGE_SIZE,page*PAGE_SIZE])); rows=[]
+    for r in rs: rows.append([(f'#{r["id"]} · {name(person(r["uid"]))} · {rub(r["amount"])}',f'a:finedetail:{r["id"]}:{scope}:{page}')])
+    nav=[]
+    if page: nav.append(('◀',f'a:finelist:{scope}:{page-1}'))
+    if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'a:finelist:{scope}:{page+1}'))
+    await screen(bot,u,banner('ШТРАФЫ')+f'\nЗаписей: {total}'+('\n'+notice if notice else '')+('\nНет записей.' if not total else ''),rows+[nav,back(dest)])
+async def fine_detail(bot,u,fid,scope='all',page=0):
+    f=one('SELECT * FROM fines WHERE id=?',(fid,)); dest=f'a:finelist:{scope}:{page}'
+    if not f: return await screen(bot,u,'Штраф не найден.',[back(dest)])
+    rows=[]; d=one('SELECT * FROM discipline WHERE fine_id=?',(fid,)); w=one('SELECT * FROM warns WHERE id=? AND removed IS NULL',(d['warn_id'],)) if d and d['warn_id'] else None
+    if f['status'] in ('active','checking'): rows.append([('✅ Отметить оплаченным',f'a:fclose:paid:{fid}:{scope}:{page}'),('❌ Отменить',f'a:fclose:cancelled:{fid}:{scope}:{page}')])
+    if w: rows.append([('Снять связанный выговор',f'a:unwarn:{w["id"]}')])
+    if d:
+        for i,_ in enumerate(json.loads(d['photos'])): rows.append([(f'📷 Доказательство {i+1}',f'a:fproof:{fid}:{i}:{scope}:{page}')])
+    await screen(bot,u,banner('ШТРАФ №'+str(fid))+f'\n{name(person(f["uid"]))}\n💰 {rub(f["amount"])} · {STAT.get(f["status"],f["status"])}\nПричина: {f["reason"]}\nВыдал: {name(person(f["issuer"])) if person(f["issuer"]) else f["issuer"]}\nСрок (UTC): {f["due"]}'+('\nСвязанный выговор снимается отдельно.' if w else '')+('\nЗакрытие: '+f['close_reason'] if f['close_reason'] else ''),rows+[back(dest)])
+async def warn_list(bot,u,scope,page=0,notice=''):
+    expire_warns(); rs=warnings(int(scope)) if scope!='all' else allrows('SELECT * FROM warns WHERE removed IS NULL ORDER BY id DESC'); page=max(0,min(page,max(0,(len(rs)-1)//PAGE_SIZE))); dest='a:discipline' if scope=='all' else f'a:person:view:{scope}'; rows=[[(f'#{r["id"]} · {name(person(r["uid"]))} · {r["reason"][:30]}',f'a:warndetail:{r["id"]}:{scope}:{page}')] for r in rs[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]; nav=[]
+    if page: nav.append(('◀',f'a:warnlist:{scope}:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(rs): nav.append(('▶',f'a:warnlist:{scope}:{page+1}'))
+    await screen(bot,u,banner('АКТИВНЫЕ ВЫГОВОРЫ')+f'\nВсего: {len(rs)}'+('\n'+notice if notice else ''),rows+[nav,back(dest)])
 async def eligible(bot,p):
     n=p['rank']; u=p['uid']; expire_warns()
     if n not in PROMOS: return 'Уровни 8–9 назначаются по итогам голосования; 10–11 закреплены за основателями.'
@@ -195,16 +320,16 @@ async def eligible(bot,p):
     if n==1 and (not p['charter_ack'] or not await in_group(bot,u)): return 'Сначала вступи в общий чат и нажми «Ознакомлен» в уставе.'
     return None
 async def proof_screen(bot,u,state):
-    x=await state.get_data(); await screen(bot,u,f"{x['body']}\n\nПрикреплено фото: {len(x.get('photos',[]))}/10. Отправь фото в чат, затем нажми «Отправить».",[[('📨 Отправить','submit')],back()])
+    x=await state.get_data(); await screen(bot,u,f"{x['body']}\n\nПрикреплено фото: {len(x.get('photos',[]))}/10. Отправь фото в чат, затем нажми «Отправить».",[[('📨 Отправить','submit')],back(form_back('proof',x))])
 async def begin_case(bot,u,state,kind,body,rank=None,ref=None,photos=None):
     await state.clear(); await state.set_state('proof'); await state.update_data(kind=kind,body=body,rank=rank,ref=ref,photos=photos or []); await proof_screen(bot,u,state)
 async def list_people(bot,u,mode,page=0):
-    rs=allrows('SELECT * FROM people ORDER BY nick,gid LIMIT ? OFFSET ?',(PAGE_SIZE,page*PAGE_SIZE)); rows=[[(name(p),f'a:person:{mode}:{p["uid"]}')] for p in rs]; nav=[]
+    rs=allrows('SELECT * FROM people ORDER BY nick,gid LIMIT ? OFFSET ?',(PAGE_SIZE,page*PAGE_SIZE)); rows=[[(name(p)+(' · 🏖' if leave_rows(p['uid'],'active') else ''),f'a:person:{mode}:{p["uid"]}')] for p in rs]; nav=[]
     if page: nav.append(('◀',f'a:list:{mode}:{page-1}'))
     if one('SELECT 1 FROM people LIMIT 1 OFFSET ?',((page+1)*PAGE_SIZE,)): nav.append(('▶',f'a:list:{mode}:{page+1}'))
-    await screen(bot,u,'Выбери участника:',rows+[nav,[('🔎 По статику / Telegram ID',f'a:search:{mode}')],back('admin')])
+    await screen(bot,u,'Выбери участника:',rows+[nav,[('🔎 По нику / статику / ID',f'a:search:{mode}')],back('admin')])
 def admin_rows(u):
-    rows=[[('👥 Участники','a:list:view:0'),(f'📥 Заявки ({queue_count()})','a:queue:0')],[('⚠ Выдать наказание','a:list:fine:0'),('💰 Выплаты','a:list:payout:0')],[('📢 Объявление','a:news'),('📝 Редактировать разделы','a:info')],[('🔍 Сверка состава','a:roster'),('🏷 Обновить статики','a:tags')]]
+    rows=[[('👥 Участники','a:list:view:0'),(f'📥 Заявки ({queue_count()})','a:queue:0')],[('⚖ Дисциплина','a:discipline'),('💰 Выплаты','a:payouts:0')],[('🏖 Отгулы ('+str(len(leave_rows(None,'active')))+')','a:leaves')],[('📢 Объявление','a:news'),('📝 Редактировать разделы','a:info')],[('🔍 Сверка состава','a:roster'),('🏷 Обновить статики','a:tags')]]
     if u==owner(): rows.append([('🔑 Управление админами','a:roles')])
     return rows+[back()]
 async def admin_home(bot,u):
@@ -214,11 +339,11 @@ async def admin_person(bot,u,state,mode,target):
     p=person(target)
     if not p: return await screen(bot,u,'Участник не найден.',[back('admin')])
     if mode=='fine': return await screen(bot,u,'Нарушение: '+name(p),[[(t,f'a:off:{target}:{i}')] for i,(t,_,_) in enumerate(OFFENSES)]+[back('admin')])
-    if mode=='payout': return await form(bot,u,state,'a:payout',f'{name(p)}\nВведи сумму начисления в рублях.',target=target)
+    if mode=='payout': return await form(bot,u,state,'a:payout',f'{name(p)}\nВведи сумму начисления в рублях.',target=target,return_to=f'a:person:view:{target}')
     if mode=='role':
         if u!=owner(): return
         return await screen(bot,u,name(p)+'\n'+('Есть доступ' if admin(target) else 'Нет доступа'),[[('Выдать',f'a:grant:{target}'),('Отозвать',f'a:revoke:{target}')],back('a:roles')])
-    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:fines:{target}'),('Обновить статик',f'a:tag:{target}')],[('Исключить',f'a:kickask:{target}')],back('a:list:view:0')]
+    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:finelist:{target}:0'),('Обновить статик',f'a:tag:{target}')],[('Отгулы',f'a:personleaves:{target}')],[('Исключить',f'a:kickask:{target}')],back('a:list:view:0')]
     await screen(bot,u,profile_text(p)+f'\nTelegram ID: {target}',rows,html_mode=True)
 async def case_view(bot,u,cid):
     r=one('SELECT * FROM cases WHERE id=?',(cid,))
@@ -226,13 +351,22 @@ async def case_view(bot,u,cid):
     photos=json.loads(r['photos']); rows=[]
     for i in range(len(photos)): rows.append([(f'📷 Подтверждение {i+1}',f'a:proof:{cid}:{i}')])
     if r['status']=='pending': rows.append([('✅ Одобрить',f'a:yes:{cid}'),('❌ Отклонить',f'a:no:{cid}')])
-    await screen(bot,u,f"№{cid} · {KINDS.get(r['kind'],r['kind'])}\n{name(person(r['uid']))}\n{STAT.get(r['status'],r['status'])}\n\n{r['body']}",rows+[back('a:queue:0')])
+    extra=''
+    if r['kind']=='leave':
+        period=one('SELECT * FROM leave_periods WHERE cid=?',(cid,)); extra='\n📅 '+(period_label(period) if period else 'Уточнить даты')
+        if not period or not period['start_date'] or not period['end_date']: rows.insert(0,[('✏ Указать даты',f'a:leavedates:{cid}')])
+    await screen(bot,u,f"№{cid} · {KINDS.get(r['kind'],r['kind'])}\n{name(person(r['uid']))}\n{STAT.get(r['status'],r['status'])}{extra}\n\n{r['body']}",rows+[back(f'a:qcat:{r["kind"]}:0')])
 async def decision(bot,u,cid,yes,reason=''):
     r=one('SELECT * FROM cases WHERE id=?',(cid,))
     if not r or r['status']!='pending': return 'Заявка уже обработана.'
     if yes and r['kind']=='promotion':
         err=await eligible(bot,person(r['uid'])) if person(r['uid']) else 'Участник выбыл.'
         if err: return err
+    if yes and r['kind']=='leave':
+        period=one('SELECT * FROM leave_periods WHERE cid=?',(cid,))
+        if not period or not period['start_date'] or not period['end_date']: return 'Сначала укажи даты отгула в карточке заявки.'
+        if period['end_date']<today().isoformat(): return 'Период уже прошёл. Уточни даты или отклони заявку.'
+        if overlap(r['uid'],period['start_date'],period['end_date'],cid): return 'Пересечение с другим отгулом. Проверь даты.'
     if r['kind']=='appeal':
         f=one('SELECT * FROM fines WHERE id=?',(r['ref'],))
         if f and f['issuer']==u: return 'Жалобу рассматривает другой администратор.'
@@ -240,15 +374,19 @@ async def decision(bot,u,cid,yes,reason=''):
     if not res: return 'Не удалось обработать заявку: данные изменились или подтверждения уже использованы.'
     if yes and r['kind']=='promotion': msg=banner('НОВЫЙ УРОВЕНЬ')+f'\n🎉 Поздравляем, {person(r["uid"])["nick"] or "Соколенок"}!\nТвой вклад в развитие семьи не остался незамеченным. Руководство одобрило заявку.\n\n🎖 Уровень семьи: {r["rank"]} → {r["rank"]+1}\nИзменение в игре выполняет руководство.\n{LINE}\nТвой вклад определяет твой рост. 🦅'
     else: msg=banner('РЕШЕНИЕ ПО ЗАЯВКЕ')+f'\n{"✅" if yes else "❌"} Заявка №{cid} ({KINDS.get(r["kind"])}) — {"одобрена" if yes else "отклонена"}.'
-    await safe(bot,r['uid'],msg+('\nПричина: '+reason if reason else ''))
+    if r['kind']=='leave':
+        period=one('SELECT * FROM leave_periods WHERE cid=?',(cid,))
+        if period: msg+='\n📅 '+period_label(period)
+    await notify(bot,r['uid'],msg+('\nПричина: '+reason if reason else ''))
     if yes and r['kind']=='reward':
-        for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)): await safe(bot,split['uid'],f'Начислено {rub(split["amount"])} по заявке #{cid}.')
+        for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)): await notify(bot,split['uid'],f'Начислено {rub(split["amount"])} по заявке #{cid}.')
     await refresh_admin_panels(bot)
     return msg
 @router.message(F.chat.type=='private',CommandStart())
 @router.message(F.chat.type=='private',Command('menu','cancel'))
 async def start(m:Message,state:FSMContext,bot:Bot):
     await home(bot,m.from_user.id,state); await drop(bot,m.chat.id,m.message_id)
+    await refresh_notice(bot,m.from_user.id)
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('chatid'))
 async def chatid(m:Message): await m.answer(f'ID чата: {m.chat.id}')
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('groupcheck'))
@@ -315,18 +453,37 @@ async def member_changed(event:ChatMemberUpdated,bot:Bot):
             if err: log.info('Статик после вступления %s: %s',u,err)
 @router.callback_query(F.message.chat.type=='private')
 async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
-    u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':'); await c.answer()
+    u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':')
+    if parts[0] in ('inbox','inote','iphoto','ireadall') and await state.get_state():
+        # Do not silently discard a draft when a notification arrives.
+        try: await c.answer('Сначала заверши действие или нажми «Назад» в меню.',show_alert=True)
+        except TelegramAPIError: pass
+        return
+    try: await c.answer()
+    except TelegramBadRequest: pass
+    if parts[0] in ('inbox','inote','iphoto','ireadall'):
+        if parts[0]=='inbox': return await inbox_view(bot,u,int(parts[1]))
+        if d=='ireadall':
+            write('UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE uid=? AND read_at IS NULL',(u,)); await refresh_notice(bot,u); return await inbox_view(bot,u)
+        if parts[0]=='inote': return await notice_view(bot,u,int(parts[1]),int(parts[2]))
+        r=one('SELECT * FROM inbox WHERE id=? AND uid=?',(int(parts[1]),u))
+        if r and r['photo']: return await screen(bot,u,'📎 Вложение к уведомлению',[back(f'inote:{parts[1]}:{parts[2]}')],r['photo'])
+        return await inbox_view(bot,u)
+    old=one('SELECT mid FROM menus WHERE bot=? AND uid=?',(bot.id,u))
+    if old and c.message.message_id!=old['mid'] and d not in ('nick','joinlink','register','home'):
+        return  # Old action buttons cannot change current data.
+
     if d=='admin' or d.startswith('a:'):
         if not admin(u): return await home(bot,u,state)
         if parts[1:2] and parts[1] in ('roles','grant','revoke','roleid') and u!=owner(): return await home(bot,u,state)
     elif d not in ('home','register','nick','submit','joinlink') and not p: return await home(bot,u,state)
-    if d not in ('submit','a:broadcast','a:offconfirm'): await state.clear()
+    if d not in ('submit','a:broadcast','a:offconfirm','leave:send'): await state.clear()
     if d=='home': return await home(bot,u,state)
     if d=='joinlink': return await show_join_link(bot,u,state)
     if d in ('nick','register'): return await form(bot,u,state,'nick' if p else 'regnick','Напиши игровой ник на русском, например Иван Иванов.')
     if d=='profile':
         expire_warns()
-        return await screen(bot,u,profile_text(p),[[('📈 Достижения и повышения','achievements')],[('💸 Мои выплаты','mypays'),('⚖ Варны и штрафы','fines')],[('✏ Изменить ник','nick')],back()],html_mode=True)
+        return await screen(bot,u,profile_text(p),[[('📈 Достижения и повышения','achievements')],[('💸 Мои выплаты','mypays'),('⚖ Варны и штрафы','fines')],[('🏖 Мои отгулы','leave'),('✏ Изменить ник','nick')],[('📂 Все мои заявки','history')],back()],html_mode=True)
     if d=='info': return await screen(bot,u,banner('ИНФОРМАЦИЯ О СЕМЬЕ')+'\nУстав, обязанности и действующие регламенты.',[[(title,'section:'+key)] for key,(title,_) in SECTIONS.items()]+[back()])
     if parts[0]=='section':
         k=parts[1]; title,chs=SECTIONS[k]; rows=[[(t,'chapter:'+key)] for key,(t,_) in chs.items()]
@@ -334,10 +491,12 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         return await screen(bot,u,banner(title)+'\nВыбери главу. Все правила семьи — в одном месте.',rows+[back('info')])
     if parts[0]=='chapter':
         k=parts[1]; g,t,b=CHAPTERS[k]; r=one('SELECT * FROM info WHERE key=?',(k,)); title='🦅 SOKOLENOK | '+t; body=r['body'] if r else b; photo=r['photo'] if r else None
-        if photo: body=body[:max(0,1000-len(title)-len(LINE)-2)]
-        return await screen(bot,u,chapter_html(title,body,formatted=not bool(r)),[back('section:'+g)],photo,html_mode=True)
+        return await screen(bot,u,chapter_html(title,body,formatted=not bool(r)),([[( '📷 Фото / пример', 'chapterphoto:'+k)]] if photo else [])+[back('section:'+g)],html_mode=True)
+    if parts[0]=='chapterphoto':
+        k=parts[1]; g,t,b=CHAPTERS[k]; r=one('SELECT * FROM info WHERE key=?',(k,))
+        return await screen(bot,u,t,[back('chapter:'+k)],r['photo'] if r else None)
     if d=='ack':
-        write('UPDATE people SET charter_ack=? WHERE uid=?',(now(),u)); return await screen(bot,u,'Ознакомление с уставом записано.',[back('section:charter')])
+        write('UPDATE people SET charter_ack=? WHERE uid=?',(now(),u)); return await screen(bot,u,'✅ Ознакомление с уставом записано.',[[('Подать на повышение','promo')],back('section:charter')])
     if d=='achievements': return await screen(bot,u,banner('ДОСТИЖЕНИЯ И ПОВЫШЕНИЯ')+'\n🎖 Уровень семьи: '+str(p['rank'])+' из 11\n\nТвой вклад определяет твой рост.',[[('⬆ Подать на повышение','promo')],[('💵 Отчёт на вознаграждение','reward')],[('📂 История заявок','history')],[('📜 Правила повышения','section:promotion')],back()])
     if d=='promo':
         err=await eligible(bot,p)
@@ -346,24 +505,79 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         return await begin_case(bot,u,state,'promotion',f'{name(p)}\nУровень {p["rank"]} → {p["rank"]+1}\nУсловия: {PROMOS[p["rank"]][1]}',rank=p['rank'])
     if d=='reward': return await screen(bot,u,'Выбери выполненный контракт:',[[(f'{t} · {rub(a)}',f'contract:{i}')] for i,(t,a) in enumerate(CONTRACTS)]+[back('achievements')])
     if parts[0]=='contract': return await form(bot,u,state,'contract','Введи статики всех участников через пробел (включая себя). Если выполнял один — напиши свой статик.',contract=int(parts[1]))
-    if d in ('leave','idea','salaryreport','referral'):
+    if d=='leave': return await leave_home(bot,u)
+    if d=='leave:new':
+        return await screen(bot,u,banner('ОФОРМЛЕНИЕ ОТГУЛА')+'\nВыбери период или укажи даты вручную.',[[('Сегодня','leave:quick:1'),('2 дня','leave:quick:2'),('3 дня','leave:quick:3')],[('7 дней','leave:quick:7'),('📅 Свои даты','leave:dates')],back('leave')])
+    if d=='leave:dates': return await form(bot,u,state,'leave:dates','Укажи даты начала и окончания в формате ДД.ММ.ГГГГ — ДД.ММ.ГГГГ. Часовой пояс: '+str(TZ)+'.',return_to='leave')
+    if parts[:2]==['leave','quick']:
+        start=today(); end=start+timedelta(days=int(parts[2])-1)
+        return await form(bot,u,state,'leave:reason',f'Период: {pretty(start.isoformat())} — {pretty(end.isoformat())}\nУкажи причину.',start=start.isoformat(),end=end.isoformat(),return_to='leave')
+    if parts[:2]==['leave','list']: return await leave_list(bot,u,page=int(parts[2]))
+    if parts[:2]==['leave','view']: return await leave_detail(bot,u,int(parts[2]))
+    if parts[:2]==['leave','endask']: return await screen(bot,u,'Отозвать заявку или досрочно завершить отгул?',[[('Подтвердить',f'leave:end:{parts[2]}')],back(f'leave:view:{parts[2]}')])
+    if parts[:2]==['leave','end']:
+        r=end_leave(int(parts[2]),u); await refresh_admin_panels(bot); return await leave_home(bot,u,'Отгул завершён / заявка отозвана.' if r else 'Действие уже выполнено или недоступно.')
+    if d=='leave:send':
+        if await state.get_state()!='leave:confirm': return await leave_home(bot,u,'Черновик устарел.')
+        x=await state.get_data(); cid=create_leave(u,x['start'],x['end'],x['reason']); await state.clear()
+        if cid: await notice_case(bot,cid)
+        return await leave_home(bot,u,f'✅ Заявка №{cid} отправлена.' if cid else 'Период пересекается с другой заявкой или дата уже прошла.')
+    if d in ('idea','salaryreport','referral'):
         k={'leave':'leave','idea':'idea','salaryreport':'salary','referral':'referral'}[d]; prompts={'leave':'Укажи даты начала и окончания отгула и причину.','idea':'Опиши своё предложение.','salary':'Опиши работу за неделю.','referral':'Укажи ник и статик приглашённого участника.'}; return await form(bot,u,state,'case:'+k,prompts[k])
     if d=='salary': return await screen(bot,u,banner('ОПЛАТА ТРУДА')+'\nРеальный вклад — реальные игровые вознаграждения.',[[('📜 Расценки и регламент','section:payroll')],[('📂 Мои выплаты','mypays')],[('📋 Отчёт за неделю','salaryreport'),('🤝 Приглашение','referral')],back()])
-    if d=='mypays':
-        rs=allrows('SELECT * FROM payouts WHERE uid=? ORDER BY id DESC LIMIT 20',(u,)); return await screen(bot,u,'💰 Мои выплаты\n'+('\n'.join(f"#{r['id']} · {rub(r['amount'])} · {STAT.get(r['status'])}\n{r['reason']}" for r in rs) or 'Нет начислений.'),[back('salary')])
-    if d=='history':
-        rs=allrows('SELECT * FROM cases WHERE uid=? ORDER BY id DESC LIMIT 20',(u,)); return await screen(bot,u,'История заявок\n'+('\n'.join(f"#{r['id']} · {KINDS.get(r['kind'])} · {STAT.get(r['status'])}" for r in rs) or 'Пока пусто.'),[back('achievements')])
-    if d=='fines':
-        expire_warns(); rs=allrows("SELECT * FROM fines WHERE uid=? AND status IN ('active','checking') ORDER BY id",(u,)); w=warnings(u); return await screen(bot,u,f'⚖ Варны и штрафы\nВыговоры: {len(w)}/3\n'+('\n'.join(r['reason'] for r in w) or 'Нет выговоров.')+'\nЗадолженность: '+rub(sum(r['amount'] for r in rs)),[[(f"#{r['id']} · {rub(r['amount'])}",f'fine:{r["id"]}')] for r in rs[:30]]+[[('История','finehist'),('Регламент','section:discipline')],back()])
-    if d=='finehist':
-        rs=allrows('SELECT * FROM fines WHERE uid=? ORDER BY id DESC LIMIT 20',(u,)); wr=allrows('SELECT * FROM warns WHERE uid=? ORDER BY id DESC LIMIT 20',(u,)); return await screen(bot,u,'История\n'+'\n'.join(f"#{r['id']} {rub(r['amount'])} · {STAT.get(r['status'])}: {r['reason']}" for r in rs)+'\nВыговоры:\n'+'\n'.join(f"#{r['id']} {'снят' if r['removed'] else 'действует'}: {r['reason']}" for r in wr),[back('fines')])
+    if d=='mypays' or parts[0]=='mypays':
+        page=int(parts[1]) if len(parts)>1 else 0
+        total=one('SELECT count(*) n FROM payouts WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
+        rs=allrows('SELECT * FROM payouts WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE)); debt=one("SELECT coalesce(sum(amount),0) s FROM payouts WHERE uid=? AND status='accrued'",(u,))['s']; nav=[]
+        if page: nav.append(('◀',f'mypays:{page-1}'))
+        if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'mypays:{page+1}'))
+        return await screen(bot,u,banner('МОИ ВЫПЛАТЫ')+f'\nОжидает выплаты: {rub(debt)}\nВсего начислений: {total}',[[(f'#{r["id"]} · {rub(r["amount"])} · {STAT.get(r["status"])}',f'mypay:{r["id"]}:{page}')] for r in rs]+[nav,back('salary')])
+    if parts[0]=='mypay':
+        r=one('SELECT * FROM payouts WHERE uid=? AND id=?',(u,int(parts[1])))
+        return await screen(bot,u,banner('ВЫПЛАТА')+f'\n{rub(r["amount"])} · {STAT.get(r["status"])}\n{r["reason"]}\n{r["created"]} UTC' if r else 'Выплата не найдена.',[back(f'mypays:{parts[2]}')])
+    if d=='history' or parts[0]=='history':
+        page=int(parts[1]) if len(parts)>1 else 0; total=one('SELECT count(*) n FROM cases WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE))); rs=allrows('SELECT * FROM cases WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE)); nav=[]
+        if page: nav.append(('◀',f'history:{page-1}'))
+        if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'history:{page+1}'))
+        return await screen(bot,u,banner('МОИ ЗАЯВКИ')+f'\nВсего: {total}',[[(f'#{r["id"]} · {KINDS.get(r["kind"])} · {STAT.get(r["status"])}',f'mycase:{r["id"]}:{page}')] for r in rs]+[nav,back('achievements')])
+    if parts[0]=='mycase':
+        cid,page=int(parts[1]),int(parts[2]); r=one('SELECT * FROM cases WHERE uid=? AND id=?',(u,cid))
+        if not r: return await screen(bot,u,'Заявка не найдена.',[back(f'history:{page}')])
+        if r['kind']=='leave': return await leave_detail(bot,u,cid)
+        rows=[[(f'📷 Подтверждение {i+1}',f'myproof:{cid}:{i}:{page}')] for i,_ in enumerate(json.loads(r['photos']))]
+        if r['status']=='pending': rows.append([('Отозвать заявку',f'mycancelask:{cid}:{page}')])
+        return await screen(bot,u,banner('ЗАЯВКА №'+str(cid))+f'\n{KINDS.get(r["kind"])} · {STAT.get(r["status"])}\n{r["body"]}'+('\nРешение: '+r['decision'] if r['decision'] else ''),rows+[back(f'history:{page}')])
+    if parts[0]=='myproof':
+        cid,i,page=map(int,parts[1:]); r=one('SELECT photos FROM cases WHERE uid=? AND id=?',(u,cid)); ph=json.loads(r['photos']) if r else []
+        return await screen(bot,u,f'Подтверждение заявки #{cid}',[back(f'mycase:{cid}:{page}')],ph[i]['file'] if i<len(ph) else None)
+    if parts[0]=='mycancelask': return await screen(bot,u,'Отозвать заявку?',[[('Да, отозвать',f'mycancel:{parts[1]}:{parts[2]}')],back(f'mycase:{parts[1]}:{parts[2]}')])
+    if parts[0]=='mycancel':
+        cid,page=map(int,parts[1:]); r=cancel_case(u,cid)
+        if r: await refresh_admin_panels(bot)
+        return await screen(bot,u,'Заявка отозвана.' if r else 'Заявка уже обработана.',[back(f'history:{page}')])
+    if d=='fines' or parts[0]=='fines':
+        page=int(parts[1]) if len(parts)>1 else 0
+        expire_warns(); rs=allrows("SELECT * FROM fines WHERE uid=? AND status IN ('active','checking') ORDER BY id",(u,)); w=warnings(u); return await screen(bot,u,f'⚖ Варны и штрафы\nВыговоры: {len(w)}/3\n'+('\n'.join(r['reason'] for r in w) or 'Нет выговоров.')+'\nЗадолженность: '+rub(sum(r['amount'] for r in rs)),[[(f"#{r['id']} · {rub(r['amount'])}",f'fine:{r["id"]}')] for r in rs[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]+[[('◀',f'fines:{page-1}')]]*(page>0)+[[('▶',f'fines:{page+1}')]]*((page+1)*PAGE_SIZE<len(rs))+[[('История','finehist'),('Регламент','section:discipline')],back()])
+    if d=='finehist' or parts[0]=='finehist':
+        page=int(parts[1]) if len(parts)>1 else 0; total=one('SELECT count(*) n FROM fines WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE))); rs=allrows('SELECT * FROM fines WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE)); nav=[]
+        if page: nav.append(('◀',f'finehist:{page-1}'))
+        if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'finehist:{page+1}'))
+        return await screen(bot,u,banner('ИСТОРИЯ ШТРАФОВ')+f'\nВсего: {total}',[[(f'#{r["id"]} · {rub(r["amount"])} · {STAT.get(r["status"])}',f'fine:{r["id"]}:hist:{page}')] for r in rs]+[nav,[('История выговоров','mywarns:0')],back('fines')])
+    if parts[0]=='mywarns':
+        page=int(parts[1]); total=one('SELECT count(*) n FROM warns WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE))); rs=allrows('SELECT * FROM warns WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE)); nav=[]
+        if page: nav.append(('◀',f'mywarns:{page-1}'))
+        if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'mywarns:{page+1}'))
+        return await screen(bot,u,banner('ИСТОРИЯ ВЫГОВОРОВ')+f'\nВсего: {total}',[[(f'#{r["id"]} · '+('снят' if r['removed'] else 'действует')+' · '+r['reason'][:42],f'mywarn:{r["id"]}:{page}')] for r in rs]+[nav,back('finehist')])
+    if parts[0]=='mywarn':
+        r=one('SELECT * FROM warns WHERE uid=? AND id=?',(u,int(parts[1])))
+        return await screen(bot,u,banner('ВЫГОВОР')+f'\n{r["reason"]}\nВыдан: {r["created"]} UTC'+('\nСнят: '+r['removed']+' UTC\n'+(r['removal_reason'] or '') if r['removed'] else '\nДействует') if r else 'Выговор не найден.',[back(f'mywarns:{parts[2]}')])
     if parts[0]=='fine':
         fid=int(parts[1]); f=one('SELECT * FROM fines WHERE uid=? AND id=?',(u,fid))
         if not f: return await screen(bot,u,'Штраф не найден.',[back('fines')])
         rows=[]
         if f['status']=='active': rows.append([('Подтвердить оплату',f'pay:{fid}')])
         if f['status'] in ('active','checking'): rows.append([('Обжаловать',f'appeal:{fid}'),('Отсрочка',f'delay:{fid}')])
-        return await screen(bot,u,f"Штраф #{fid}\n{rub(f['amount'])}\n{f['reason']}\n{STAT.get(f['status'])}\nСрок (UTC): {f['due']}",rows+[back('fines')])
+        return await screen(bot,u,banner('ШТРАФ №'+str(fid))+f"\n{rub(f['amount'])}\n{f['reason']}\n{STAT.get(f['status'])}\nСрок (UTC): {f['due']}"+('\nРешение: '+f['close_reason'] if f['close_reason'] else ''),rows+[back(f'finehist:{parts[3]}' if len(parts)>3 else 'fines')])
     if parts[0] in ('pay','appeal','delay'):
         fid=int(parts[1]); f=one("SELECT * FROM fines WHERE id=? AND uid=? AND status IN ('active','checking')",(fid,u))
         if not f: return await screen(bot,u,'Штраф закрыт.',[back('fines')])
@@ -390,25 +604,65 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                 if k=='reward':
                     for target in x.get('targets',[]): db.execute('INSERT INTO reward_split VALUES(?,?,?)',(cid,target['uid'],target['amount']))
         except sqlite3.IntegrityError: return await screen(bot,u,'Такая заявка уже на проверке.',[back()])
-        await state.clear(); await screen(bot,u,f'Заявка №{cid} отправлена руководству.',[back()]); await notice_case(bot,cid); return
+        await state.clear(); await screen(bot,u,f'✅ Заявка №{cid} отправлена руководству.',[[('📂 История заявок','history')],back(form_back('proof',x))]); await notice_case(bot,cid); return
     if d=='admin': return await admin_home(bot,u)
     if parts[0]!='a': return await home(bot,u,state)
     a=parts[1]
+    if a=='discipline': return await discipline_home(bot,u)
+    if a=='finelist': return await fine_list(bot,u,parts[2],int(parts[3]))
+    if a=='finedetail': return await fine_detail(bot,u,int(parts[2]),parts[3],int(parts[4]))
+    if a=='fproof':
+        fid,i,scope,page=int(parts[2]),int(parts[3]),parts[4],parts[5]; r=one('SELECT photos FROM discipline WHERE fine_id=?',(fid,)); photos=json.loads(r['photos']) if r else []
+        if i>=len(photos): return await fine_detail(bot,u,fid,scope,int(page))
+        return await screen(bot,u,f'Доказательство штрафа #{fid}',[back(f'a:finedetail:{fid}:{scope}:{page}')],photos[i]['file'])
+    if a=='fclose':
+        status,fid,scope,page=parts[2],int(parts[3]),parts[4],int(parts[5]); f=one("SELECT * FROM fines WHERE id=? AND status IN ('active','checking')",(fid,))
+        if not f: return await fine_list(bot,u,scope,page,'Штраф уже закрыт.')
+        return await form(bot,u,state,'a:fclose',('Отмена штрафа' if status=='cancelled' else 'Подтверждение оплаты')+f' #{fid} · {rub(f["amount"])}\nУкажи причину / подтверждение.',fid=fid,status=status,scope=scope,page=page,return_to=f'a:finedetail:{fid}:{scope}:{page}')
+    if a=='warnlist': return await warn_list(bot,u,parts[2],int(parts[3]))
+    if a=='warndetail':
+        wid,scope,page=int(parts[2]),parts[3],parts[4]; r=one('SELECT * FROM warns WHERE id=?',(wid,))
+        if not r: return await warn_list(bot,u,scope,int(page))
+        rows=[[('Снять выговор',f'a:unwarn:{wid}:{scope}:{page}')]] if not r['removed'] else []
+        return await screen(bot,u,banner('ВЫГОВОР №'+str(wid))+f'\n{name(person(r["uid"]))}\n{r["reason"]}\nВыдан: {r["created"]} UTC',rows+[back(f'a:warnlist:{scope}:{page}')])
+    if a=='leaves': return await admin_leaves(bot,u)
+    if a=='leavelist': return await leave_list(bot,u,parts[2],int(parts[3]),True)
+    if a=='leaveview': return await leave_detail(bot,u,int(parts[2]),True)
+    if a=='personleaves':
+        target=int(parts[2]); rs=leave_rows(target)
+        return await screen(bot,u,banner('ОТГУЛЫ УЧАСТНИКА')+'\n'+name(person(target))+'\n'+leave_summary(target),leave_buttons(rs[:PAGE_SIZE],'a:leaveview')+[back(f'a:person:view:{target}')])
+    if a=='leavedates': return await form(bot,u,state,'a:leavedates','Укажи точный период: 15.12.2026 — 18.12.2026.',cid=int(parts[2]),return_to=f'a:leaveview:{parts[2]}')
+    if a=='leaveendask': return await screen(bot,u,'Отозвать заявку или досрочно завершить отгул?',[[('Подтвердить',f'a:leaveend:{parts[2]}')],back(f'a:leaveview:{parts[2]}')])
+    if a=='leaveend':
+        r=end_leave(int(parts[2]),u,True)
+        if r: await notify(bot,r['uid'],f'Отгул №{r["id"]} завершён / отозван руководством.'); await refresh_admin_panels(bot)
+        return await admin_leaves(bot,u)
+    if a=='payouts':
+        page=int(parts[2]); rs=allrows("SELECT * FROM payouts WHERE status='accrued' ORDER BY id LIMIT ? OFFSET ?",(PAGE_SIZE,page*PAGE_SIZE)); total=one("SELECT count(*) n,coalesce(sum(amount),0) s FROM payouts WHERE status='accrued'")
+        rows=[[(f'#{r["id"]} · {name(person(r["uid"]))} · {rub(r["amount"])}',f'a:pdetail:{r["id"]}')] for r in rs]; nav=[]
+        if page: nav.append(('◀',f'a:payouts:{page-1}'))
+        if (page+1)*PAGE_SIZE<total['n']: nav.append(('▶',f'a:payouts:{page+1}'))
+        return await screen(bot,u,banner('ВЫПЛАТЫ')+f'\nК выплате: {rub(total["s"])} · {total["n"]} начислений',[[('➕ Начислить','a:list:payout:0')]]+rows+[nav,back('admin')])
+    if a=='pdetail':
+        r=one('SELECT * FROM payouts WHERE id=?',(int(parts[2]),))
+        if not r: return await screen(bot,u,'Выплата не найдена.',[back('a:payouts:0')])
+        rows=[[('✅ Подтвердить выплату',f'a:paid:{r["id"]}')]] if r['status']=='accrued' else []
+        return await screen(bot,u,banner('ВЫПЛАТА')+f'\n{name(person(r["uid"]))}\n{rub(r["amount"])} · {STAT.get(r["status"])}\n{r["reason"]}',rows+[back('a:payouts:0')])
     if a=='list':
         if parts[2]=='role' and u!=owner(): return
         return await list_people(bot,u,parts[2],int(parts[3]))
-    if a=='search': return await form(bot,u,state,'a:search','Введи статик или tg:Telegram ID.',mode=parts[2])
+    if a=='search': return await form(bot,u,state,'a:search','Введи игровой ник, статик или tg:Telegram ID.',mode=parts[2],return_to=f'a:list:{parts[2]}:0')
     if a=='person': return await admin_person(bot,u,state,parts[2],int(parts[3]))
     if a=='roles': return await screen(bot,u,'🔑 Доступ к админке\nОснователи защищены.\nДополнительные админы: '+(', '.join(str(r['uid']) for r in allrows('SELECT * FROM admins')) or 'нет'),[[('Выбрать участника','a:list:role:0'),('По Telegram ID','a:roleid')],back('admin')])
     if a=='roleid': return await form(bot,u,state,'a:roleid','Введи Telegram ID участника.')
     if a in ('grant','revoke'):
         target=int(parts[2]);
         if founder(target) or not person(target): return await screen(bot,u,'Доступ основателей защищён, получатель должен быть зарегистрирован.',[back('a:roles')])
-        write('INSERT OR IGNORE INTO admins VALUES(?)' if a=='grant' else 'DELETE FROM admins WHERE uid=?',(target,)); audit(u,f'{a} {target}'); await safe(bot,target,'Админ-доступ выдан.' if a=='grant' else 'Админ-доступ отозван.'); await screen(bot,target,home_text(person(target)),menu_rows(target),html_mode=True); return await screen(bot,u,'Права обновлены.',[back('a:roles')])
+        write('INSERT OR IGNORE INTO admins VALUES(?)' if a=='grant' else 'DELETE FROM admins WHERE uid=?',(target,)); audit(u,f'{a} {target}'); await notify(bot,target,'Админ-доступ выдан.' if a=='grant' else 'Админ-доступ отозван.'); return await screen(bot,u,'Права обновлены.',[back('a:roles')])
     if a=='level':
         target=int(parts[2]);
         if founder(target): return await screen(bot,u,'Уровень основателя закреплён.',[back('admin')])
-        return await form(bot,u,state,'a:level','Введи уровень 1–9. Для 8–9 необходимо решение голосования.',target=target)
+        return await form(bot,u,state,'a:level','Введи уровень 1–9. Для 8–9 необходимо решение голосования.',target=target,return_to=f'a:person:view:{target}')
     if a=='pos':
         target=int(parts[2]); p2=person(target)
         if not p2: return await screen(bot,u,'Участник не найден.',[back('admin')])
@@ -418,30 +672,40 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         if title in ('Бог','Отец','Соколенок') or not person(target): return
         if one('SELECT 1 FROM positions WHERE uid=? AND title=?',(target,title)): write('DELETE FROM positions WHERE uid=? AND title=?',(target,title)); msg='Снята должность: '
         else: write('INSERT INTO positions VALUES(?,?,?)',(target,title,now())); msg='Назначена должность: '
-        audit(u,msg+title+f' {target}'); await safe(bot,target,banner('НАЗНАЧЕНИЕ')+'\n'+msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target))); return await screen(bot,u,msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target)),[back(f'a:pos:{target}')])
+        audit(u,msg+title+f' {target}'); await notify(bot,target,banner('НАЗНАЧЕНИЕ')+'\n'+msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target))); return await screen(bot,u,msg+title+'\nТекущие должности: '+', '.join(assigned_positions(target)),[back(f'a:pos:{target}')])
     if a=='queue':
-        page=int(parts[2]); rs=allrows("SELECT * FROM cases WHERE status='pending' ORDER BY id LIMIT 8 OFFSET ?",(page*8,)); apps=allrows("SELECT * FROM applications ORDER BY (nick='' OR gid=''),uid LIMIT 8 OFFSET ?",(page*8,)); rows=[[(f"#{r['id']} {KINDS.get(r['kind'])} · {name(person(r['uid']))}",f'a:case:{r["id"]}')] for r in rs]+[[(f"Вступление · {r['nick']} #{r['gid']}" if r['nick'] and r['gid'] else f"⏳ Вступление · ID {r['uid']} (без профиля)",f'a:join:{r["uid"]}:{r["revision"]}')] for r in apps]; nav=[]
-        if page: nav.append(('◀',f'a:queue:{page-1}'))
-        if len(rs)==8 or len(apps)==8: nav.append(('▶',f'a:queue:{page+1}'))
-        return await screen(bot,u,f'📥 Заявки на проверке: {queue_count()}'+('\nПока нет заявок.' if not rows else ''),rows+[nav,[('🔄 Обновить',f'a:queue:{page}')],back('admin')])
+        rows=[]
+        for k,t in [('join','Вступление'),*KINDS.items()]:
+            n=one('SELECT count(*) n FROM applications')['n'] if k=='join' else one("SELECT count(*) n FROM cases WHERE kind=? AND status='pending'",(k,))['n']
+            if n: rows.append([(f'{t} ({n})',f'a:qcat:{k}:0')])
+        return await screen(bot,u,banner('ЗАЯВКИ')+f'\nНа проверке: {queue_count()}'+('\nПока нет заявок.' if not rows else ''),rows+[[('🔄 Обновить','a:queue:0')],back('admin')])
+    if a=='qcat':
+        k=parts[2]; page=max(0,int(parts[3])); nav=[]
+        if k=='join':
+            rs=allrows("SELECT * FROM applications ORDER BY (nick='' OR gid=''),uid LIMIT ? OFFSET ?",(PAGE_SIZE+1,page*PAGE_SIZE)); rows=[[(f"Вступление · {r['nick']} #{r['gid']}" if r['nick'] and r['gid'] else f"⏳ ID {r['uid']} (без профиля)",f'a:join:{r["uid"]}:{r["revision"]}')] for r in rs[:PAGE_SIZE]]
+        else:
+            rs=allrows("SELECT * FROM cases WHERE kind=? AND status='pending' ORDER BY id LIMIT ? OFFSET ?",(k,PAGE_SIZE+1,page*PAGE_SIZE)); rows=[[(f"#{r['id']} · {name(person(r['uid']))}",f'a:case:{r["id"]}')] for r in rs[:PAGE_SIZE]]
+        if page: nav.append(('◀',f'a:qcat:{k}:{page-1}'))
+        if len(rs)>PAGE_SIZE: nav.append(('▶',f'a:qcat:{k}:{page+1}'))
+        return await screen(bot,u,banner('ВСТУПЛЕНИЕ' if k=='join' else KINDS.get(k,k).upper())+('\nНет заявок.' if not rows else ''),rows+[nav,[('🔄 Обновить',f'a:qcat:{k}:{page}')],back('a:queue:0')])
     if a=='case': return await case_view(bot,u,int(parts[2]))
     if a=='proof':
         cid=int(parts[2]); r=one('SELECT * FROM cases WHERE id=?',(cid,)); ph=json.loads(r['photos'])[int(parts[3])]; return await screen(bot,u,f'Подтверждение заявки #{cid}',[back(f'a:case:{cid}')],ph['file'])
     if a in ('yes','no'):
         cid=int(parts[2]);
         if a=='no': return await form(bot,u,state,'a:reject','Укажи причину отказа.',cid=cid)
-        return await screen(bot,u,await decision(bot,u,cid,True),[back('a:queue:0')])
+        result=await decision(bot,u,cid,True); r=one('SELECT * FROM cases WHERE id=?',(cid,)); return await screen(bot,u,result,[back(f'a:case:{cid}' if r and r['status']=='pending' else f'a:qcat:{r["kind"]}:0' if r else 'a:queue:0')])
     if a=='join':
         target=int(parts[2]); r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]));
         if not r: return await screen(bot,u,'Заявка уже обработана.',[back('a:queue:0')])
-        if not r['nick'] or not r['gid']: return await screen(bot,u,f'⏳ Вступление · Telegram ID {target}\nИгрок ещё не заполнил профиль. После регистрации заявка обновится автоматически.',[[('🔄 Обновить','a:queue:0')],back('a:queue:0')])
+        if not r['nick'] or not r['gid']: return await screen(bot,u,f'⏳ Вступление · Telegram ID {target}\nИгрок ещё не заполнил профиль. После регистрации заявка обновится автоматически.',[[('🔄 Обновить',f'a:join:{target}:{r["revision"]}')],[('Отклонить',f'a:joinno:{target}:{r["revision"]}')],back('a:qcat:join:0')])
         return await screen(bot,u,f"Вступление: {r['nick']} · #{r['gid']}\nЧат приёма: {group()}",[[('Принять',f'a:joinyes:{target}:{r["revision"]}'),('Отклонить',f'a:joinno:{target}:{r["revision"]}')],back('a:queue:0')])
     if a=='joininvite':
         target=int(parts[2]); r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]))
         if not r or not r['nick'] or not r['gid']:
             return await screen(bot,u,'Анкета не найдена или не заполнена.',[back('a:queue:0')])
         text,ok=await fresh_join_instructions(bot,target)
-        sent=await safe(bot,target,banner('ВСТУПЛЕНИЕ')+'\n'+text) if ok else None
+        sent=await notify(bot,target,banner('ВСТУПЛЕНИЕ')+'\n'+text) if ok else None
         result='✅ Игроку отправлена инструкция. Дождись его заявки в Telegram и повтори приём.' if sent else 'Не удалось отправить приглашение. Попроси игрока открыть /joinlink в боте.'
         return await screen(bot,u,result,[[('🔄 Повторить приём',f'a:joinyes:{target}:{r["revision"]}')],back('a:queue:0')])
     if a in ('joinyes','joinno'):
@@ -450,7 +714,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
             r=one('SELECT * FROM applications WHERE uid=? AND revision=?',(target,parts[3]))
             if not r: return await screen(bot,u,'Уже обработано.',[back('a:queue:0')])
             if a=='joinyes':
-                if not r['nick'] or not r['gid']: return await screen(bot,u,'Игроку необходимо заполнить профиль.',[back('a:queue:0')])
+                if not r['nick'] or not r['gid']: return await screen(bot,u,'Игроку необходимо заполнить профиль.',[back('a:qcat:join:0')])
                 if by_static(r['gid']) and by_static(r['gid'])['uid']!=target: return await screen(bot,u,'Статик занят.',[back('a:queue:0')])
                 existing=person(target)
                 if existing and existing['gid']!=r['gid']:
@@ -468,7 +732,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                     db.execute('DELETE FROM applications WHERE uid=? AND revision=?',(target,r['revision']))
                 audit(u,f'{a} {target}')
                 err=await tag(bot,target,r['gid'])
-                await safe(bot,target,'🦅 Твоя заявка принята! Добро пожаловать в SOKOLENOK. Открой /start.')
+                await notify(bot,target,'🦅 Твоя заявка принята! Добро пожаловать в SOKOLENOK. Открой /start.')
                 result='✅ Игрок принят в чат и зарегистрирован.'
                 if err: result+='\n⚠ Статик не установлен: '+err+'\nПовтори через «Обновить статики».'
             else:
@@ -480,25 +744,27 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                         if not any(t in str(e).lower() for t in ('hide_requester_missing','request not found','no join request','user_already_participant')):
                             return await screen(bot,u,'Не удалось отклонить заявку в Telegram: '+details(e)[:500],[back('a:queue:0')])
                 write('DELETE FROM applications WHERE uid=? AND revision=?',(target,r['revision'])); audit(u,f'{a} {target}')
-                await safe(bot,target,'Заявка отклонена.'); result='Заявка отклонена.'
+                await notify(bot,target,'Заявка отклонена.'); result='Заявка отклонена.'
         await refresh_admin_panels(bot)
         return await screen(bot,u,result,[back('a:queue:0')])
     if a=='off':
         target=int(parts[2]); i=int(parts[3]); t,amount,w=OFFENSES[i];
-        if amount<0: return await form(bot,u,state,'a:offamount',f'{t}\nВведи сумму '+('до 100 000 ₽' if amount==-100000 else 'фактического ущерба'),target=target,off=i)
-        return await form(bot,u,state,'a:offreason',f'{t} · {rub(amount)}\nУточни обстоятельства нарушения.',target=target,off=i,amount=amount)
+        if amount<0: return await form(bot,u,state,'a:offamount',f'{t}\nВведи сумму '+('до 100 000 ₽' if amount==-100000 else 'фактического ущерба'),target=target,off=i,return_to=f'a:person:fine:{target}')
+        return await form(bot,u,state,'a:offreason',f'{t} · {rub(amount)}\nУточни обстоятельства нарушения.',target=target,off=i,amount=amount,return_to=f'a:person:fine:{target}')
     if a=='warns':
-        target=int(parts[2]); rs=warnings(target); return await screen(bot,u,'Активные выговоры',[[(f"#{r['id']} {r['reason'][:45]}",f'a:unwarn:{r["id"]}')] for r in rs]+[back(f'a:person:view:{target}')])
-    if a=='unwarn': return await form(bot,u,state,'a:unwarn','Причина досрочного снятия выговора:',wid=int(parts[2]))
+        return await warn_list(bot,u,parts[2])
+    if a=='unwarn':
+        scope=parts[3] if len(parts)>3 else 'all'; page=int(parts[4]) if len(parts)>4 else 0
+        return await form(bot,u,state,'a:unwarn','Причина досрочного снятия выговора:',wid=int(parts[2]),scope=scope,page=page,return_to=f'a:warnlist:{scope}:{page}')
     if a=='fines':
-        target=int(parts[2]); rs=allrows("SELECT * FROM fines WHERE uid=? AND status IN ('active','checking')",(target,)); return await screen(bot,u,'Активные штрафы. Нажми для отмены.',[[(f"#{r['id']} {rub(r['amount'])}",f'a:waive:{r["id"]}')] for r in rs[:30]]+[back(f'a:person:view:{target}')])
-    if a=='waive': return await form(bot,u,state,'a:waive','Укажи причину отмены штрафа.',fid=int(parts[2]))
+        return await fine_list(bot,u,parts[2])
+    if a=='waive': return await fine_detail(bot,u,int(parts[2]))
     if a=='pays':
-        target=int(parts[2]); rs=allrows("SELECT * FROM payouts WHERE uid=? AND status='accrued'",(target,)); return await screen(bot,u,'Начисления. Нажми, чтобы отметить выплату.',[[(f"#{r['id']} {rub(r['amount'])}",f'a:paid:{r["id"]}')] for r in rs[:30]]+[back(f'a:person:view:{target}')])
+        target=int(parts[2]); rs=allrows("SELECT * FROM payouts WHERE uid=? AND status='accrued'",(target,)); return await screen(bot,u,'Начисления. Открой запись для проверки и подтверждения.',[[(f"#{r['id']} {rub(r['amount'])}",f'a:pdetail:{r["id"]}')] for r in rs[:30]]+[back(f'a:person:view:{target}')])
     if a=='paid':
         pid=int(parts[2]); r=one("SELECT * FROM payouts WHERE id=? AND status='accrued'",(pid,));
-        if r and write("UPDATE payouts SET status='paid',paid=CURRENT_TIMESTAMP WHERE id=? AND status='accrued'",(pid,)).rowcount: await safe(bot,r['uid'],f'Выплата #{pid} отмечена как выплаченная: {rub(r["amount"])}'); audit(u,f'Выплата {pid}')
-        return await screen(bot,u,'Готово.',[back('admin')])
+        if r and write("UPDATE payouts SET status='paid',paid=CURRENT_TIMESTAMP WHERE id=? AND status='accrued'",(pid,)).rowcount: await notify(bot,r['uid'],f'Выплата #{pid} отмечена как выплаченная: {rub(r["amount"])}'); audit(u,f'Выплата {pid}')
+        return await screen(bot,u,'Выплата отмечена.',[back('a:payouts:0')])
     if a=='news': return await form(bot,u,state,'a:news','Отправь текст объявления или фото с подписью.')
     if a=='info': return await screen(bot,u,'Редактирование разделов',[[(t,'a:section:'+k)] for k,(t,_) in SECTIONS.items()]+[back('admin')])
     if a=='section': return await screen(bot,u,'Выбери главу',[[(t,'a:edit:'+k)] for k,(t,_) in SECTIONS[parts[2]][1].items()]+[back('a:info')])
@@ -524,6 +790,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
             if m.status in ('member','restricted'): await bot.ban_chat_member(group(),target); await bot.unban_chat_member(group(),target,only_if_banned=True)
         with db:
             db.execute("UPDATE cases SET status='cancelled' WHERE uid=? AND status='pending'",(target,)); db.execute('DELETE FROM positions WHERE uid=?',(target,))
+            db.execute("UPDATE leave_periods SET ended_at=CURRENT_TIMESTAMP,ended_by=? WHERE ended_at IS NULL AND (end_date IS NULL OR end_date>=?) AND cid IN (SELECT id FROM cases WHERE uid=? AND kind='leave' AND status='approved')",(u,today().isoformat(),target))
         remove(target); audit(u,f'Исключён {target}'); return await screen(bot,u,'Участник исключён.',[back('admin')])
     if a=='offconfirm':
         if await state.get_state()!='a:offconfirm': return await screen(bot,u,'Подтверждение устарело.',[back('admin')])
@@ -534,16 +801,16 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
             wid=db.execute('INSERT INTO warns(uid,issuer,reason,serious) VALUES(?,?,?,1)',(target,u,reason)).lastrowid if w else None
             db.execute('INSERT INTO discipline(uid,issuer,reason,photos,fine_id,warn_id) VALUES(?,?,?,?,?,?)',(target,u,reason,json.dumps(x['photos']),fid,wid))
         audit(u,f'Наказание {target}: {reason}'); await state.clear()
-        await safe(bot,target,banner('ДИСЦИПЛИНАРНОЕ РЕШЕНИЕ')+f'\n⚠️ Причина: {reason}\n💰 Штраф: {rub(amount)}\n⚖️ Выговоры: {len(warnings(target))}/3'+('\nСрок оплаты: 3 дня.' if amount else ''))
+        await notify(bot,target,banner('ДИСЦИПЛИНАРНОЕ РЕШЕНИЕ')+f'\n⚠️ Причина: {reason}\n💰 Штраф: {rub(amount)}\n⚖️ Выговоры: {len(warnings(target))}/3'+('\nСрок оплаты: 3 дня.' if amount else ''))
         if w and len(warnings(target))>=3:
-            for a_uid in {owner(),partner()}-{0}: await safe(bot,a_uid,f'⚠ {name(person(target))}: {len(warnings(target))}/3 выговоров. Требуется разбор.')
-        return await screen(bot,u,'Наказание записано.',[back('admin')])
+            for a_uid in {owner(),partner()}-{0}: await notify(bot,a_uid,f'⚠ {name(person(target))}: {len(warnings(target))}/3 выговоров. Требуется разбор.')
+        return await screen(bot,u,'✅ Наказание записано.',[[('Открыть штраф',f'a:finedetail:{fid}:all:0')]]+[back('a:discipline')] if fid else [back('a:discipline')])
     if a=='broadcast':
         if await state.get_state()!='a:preview': return await screen(bot,u,'Черновик потерян. Создай объявление заново.',[back('admin')])
         x=await state.get_data(); await state.clear(); write('INSERT INTO news(body,photo,author) VALUES(?,?,?)',(x['body'],x['photo'],u)); n=0; total=0
         for p2 in allrows('SELECT uid FROM people'):
-            total+=1; n+=bool(await safe(bot,p2['uid'],banner('НОВОСТИ СЕМЬИ')+'\n'+x['body'],x['photo'])); await asyncio.sleep(.06)
-        audit(u,f'Рассылка {n}/{total}'); return await screen(bot,u,f'Доставлено: {n}/{total}.',[back('admin')])
+            total+=1; n+=bool(await notify(bot,p2['uid'],banner('НОВОСТИ СЕМЬИ')+'\n'+x['body'],x['photo'])); await asyncio.sleep(.06)
+        audit(u,f'Рассылка {n}/{total}'); return await screen(bot,u,f'Входящие пополнены: {total}. Карточка уведомлений доставлена/обновлена: {n}/{total}.',[back('admin')])
     return await admin_home(bot,u)
 
 @router.message(F.chat.type=='private',Command('admin','roster','import'))
@@ -575,14 +842,37 @@ async def legacy_group(m:Message,bot:Bot):
     target=r.from_user.id
     if admin(target): return
     if m.text.split()[0].split('@')[0]=='/del': await r.delete(); await drop(bot,m.chat.id,m.message_id)
-    else: await safe(bot,m.from_user.id,'Подтверди исключение в админке.',rows=[[('Исключить',f'a:kickask:{target}')]])
+    else: await notify(bot,m.from_user.id,f'Запрошено исключение: {name(person(target))}. Открой «Админ-панель → Участники» и подтверди действие в карточке игрока.')
 
 @router.message(F.chat.type=='private')
 async def input_msg(m:Message,state:FSMContext,bot:Bot):
     u=m.from_user.id; step=await state.get_state(); x=await state.get_data(); text=(m.text or m.caption or '').strip(); p=person(u)
-    async def msg(t,rows=None): await screen(bot,u,t,rows or [back('admin' if step and step.startswith('a:') else 'home')]); await drop(bot,u,m.message_id)
+    async def msg(t,rows=None):
+        current=await state.get_state(); data=await state.get_data(); dest=data.get('_return') or x.get('_return') or form_back(step or '',x)
+        await screen(bot,u,t,rows or [back(dest)]); await drop(bot,u,m.message_id)
     if step and step.startswith('a:') and not admin(u): return await home(bot,u,state)
     if step=='a:roleid' and u!=owner(): return await home(bot,u,state)
+    if step=='leave:dates' or step=='a:leavedates':
+        period=parse_period(text)
+        if not period: return await msg('Укажи две действительные даты: 15.12.2026 — 18.12.2026.')
+        if step=='a:leavedates':
+            cid=x['cid']; ok=set_leave_dates(cid,*period,u)
+            if not ok: return await msg('Нельзя изменить даты: отгул закрыт или период пересекается.')
+            await state.clear(); await drop(bot,u,m.message_id); r=one('SELECT uid,status FROM cases WHERE id=?',(cid,))
+            if r and r['status']=='approved': await notify(bot,r['uid'],f'Даты отгула №{cid} уточнены: {pretty(period[0])} — {pretty(period[1])}.')
+            return await leave_detail(bot,u,cid,True)
+        if period[0]<today().isoformat(): return await msg('Начало не может быть раньше сегодняшнего дня.')
+        await form(bot,u,state,'leave:reason',f'Период: {pretty(period[0])} — {pretty(period[1])}\nУкажи причину.',start=period[0],end=period[1],return_to='leave'); return await drop(bot,u,m.message_id)
+    if step=='leave:reason':
+        if not text or len(text)>800: return await msg('Укажи причину до 800 символов.')
+        await state.set_state('leave:confirm'); await state.update_data(reason=text)
+        return await msg(banner('ПРОВЕРЬ ЗАЯВКУ')+f'\n📅 {pretty(x["start"])} — {pretty(x["end"])}\nПричина: {text}',[[('✅ Отправить','leave:send')],back('leave')])
+    if step=='leave:confirm': return await msg('Подтверди отправку или вернись назад.',[[('✅ Отправить','leave:send')],back('leave')])
+    if step=='a:fclose':
+        if not text or len(text)>800: return await msg('Укажи причину до 800 символов.')
+        r=close_fine(x['fid'],u,x['status'],text); await state.clear(); await drop(bot,u,m.message_id)
+        if r: await notify(bot,r['uid'],f'Штраф #{r["id"]} '+('отменён' if x['status']=='cancelled' else 'оплачен')+f': {text}'); await refresh_admin_panels(bot)
+        return await fine_list(bot,u,x['scope'],x['page'],'✅ Штраф закрыт.' if r else 'Штраф уже закрыт.')
     if step in ('nick','regnick'):
         if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+)*',text) or not 2<=len(text)<=60: return await msg('Ник должен быть на русском, без подчёркиваний. Например: Иван Иванов.')
         if step=='nick' and p:
@@ -599,7 +889,7 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
         await state.clear(); await notice_join(bot,u); instructions,_=await fresh_join_instructions(bot,u); return await msg('Анкета сохранена и отправлена руководству.\n\n'+instructions,[[('🔄 Получить новую ссылку','joinlink')],back()])
     if step=='proof':
         if not p: return await home(bot,u,state)
-        if not m.photo: return await msg('Пришли фото или нажми «Отправить».',[[('Отправить','submit')],back()])
+        if not m.photo: return await msg('Пришли фото или нажми «Отправить».',[[('Отправить','submit')],back(form_back('proof',x))])
         photos=x.get('photos',[]); ph=m.photo[-1]
         if len(photos)<10 and not any(a['unique']==ph.file_unique_id for a in photos): photos.append({'file':ph.file_id,'unique':ph.file_unique_id})
         await state.update_data(photos=photos); await proof_screen(bot,u,state); return await drop(bot,u,m.message_id)
@@ -617,14 +907,21 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
         await begin_case(bot,u,state,k,text,ref=x.get('ref'),photos=photos); return await drop(bot,u,m.message_id)
     if step=='a:search' or step=='a:roleid':
         val=text.removeprefix('tg:').removeprefix('#');
-        if not val.isdigit() or len(val)>18: return await msg('Введи корректный ID.')
+        if not val.isdigit():
+            if step=='a:roleid' or text.startswith('tg:') or not text: return await msg('Введи корректный ID.')
+            matches=[p2 for p2 in allrows('SELECT * FROM people ORDER BY nick,gid') if text.casefold() in p2['nick'].casefold()]
+            if not matches: return await msg('Участник не найден. Попробуй другое имя или статик.')
+            await state.clear(); await drop(bot,u,m.message_id)
+            if len(matches)==1: return await admin_person(bot,u,state,x['mode'],matches[0]['uid'])
+            return await screen(bot,u,f'Найдено: {len(matches)}. '+('Показаны первые 30. Уточни имя при необходимости.' if len(matches)>30 else ''),[[(name(p2),f'a:person:{x["mode"]}:{p2["uid"]}')] for p2 in matches[:30]]+[[('Новый поиск',f'a:search:{x["mode"]}')],back(f'a:list:{x["mode"]}:0')])
+        if len(val)>18: return await msg('Введи корректный ID.')
         mode=x.get('mode','role'); p2=person(int(val)) if step=='a:roleid' or text.startswith('tg:') else by_static(val)
         if not p2: return await msg('Участник не найден.')
         await state.clear(); await admin_person(bot,u,state,mode,p2['uid']); return await drop(bot,u,m.message_id)
     if step=='a:level':
         target=x['target'];
         if founder(target) or not person(target) or not text.isdigit() or not 1<=int(text)<=9: return await msg('Допустим уровень 1–9 для обычного участника.')
-        set_level(target,int(text)); audit(u,f'Уровень {target}: {text}'); await safe(bot,target,f'Твой уровень изменён на {text}/11.'); await state.clear(); return await msg('Уровень обновлён.')
+        set_level(target,int(text)); audit(u,f'Уровень {target}: {text}'); await notify(bot,target,f'Твой уровень изменён на {text}/11.'); await state.clear(); await drop(bot,u,m.message_id); return await admin_person(bot,u,state,'view',target)
     if step=='a:offamount':
         val=text.replace(' ',''); lim=100000 if OFFENSES[x['off']][1]==-100000 else 1000000000
         if not val.isdigit() or not 0<int(val)<=lim: return await msg('Укажи допустимую сумму целым числом.')
@@ -639,26 +936,25 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
     if step=='a:unwarn':
         if not text: return await msg('Укажи причину.')
         r=one('SELECT * FROM warns WHERE id=? AND removed IS NULL',(x['wid'],))
-        if r: write('UPDATE warns SET removed=CURRENT_TIMESTAMP,removed_by=?,removal_reason=? WHERE id=?',(u,text,r['id'])); await safe(bot,r['uid'],'Выговор снят: '+text); audit(u,f'Снят варн {r["id"]}')
-        await state.clear(); return await msg('Готово.')
+        if r: write('UPDATE warns SET removed=CURRENT_TIMESTAMP,removed_by=?,removal_reason=? WHERE id=?',(u,text,r['id'])); await notify(bot,r['uid'],'Выговор снят: '+text); audit(u,f'Снят варн {r["id"]}')
+        await state.clear(); await drop(bot,u,m.message_id); return await warn_list(bot,u,x.get('scope','all'),x.get('page',0),'✅ Выговор снят.' if r else 'Выговор уже снят.')
     if step=='a:waive':
         if not text: return await msg('Укажи причину.')
-        r=one("SELECT * FROM fines WHERE id=? AND status IN ('active','checking')",(x['fid'],))
-        if r:
-            with db:
-                db.execute("UPDATE fines SET status='cancelled' WHERE id=?",(r['id'],)); db.execute("UPDATE cases SET status='cancelled' WHERE ref=? AND kind IN ('payment','appeal','delay') AND status='pending'",(r['id'],))
-            await safe(bot,r['uid'],f'Штраф #{r["id"]} отменён: '+text); audit(u,f'Отмена штрафа {r["id"]}: {text}')
-        await state.clear(); return await msg('Готово.')
+        r=close_fine(x['fid'],u,'cancelled',text)
+        if r: await notify(bot,r['uid'],f'Штраф #{r["id"]} отменён: '+text)
+        await state.clear(); await drop(bot,u,m.message_id); return await fine_list(bot,u,'all',notice='Штраф закрыт.' if r else 'Штраф уже закрыт.')
     if step=='a:reject':
         if not text: return await msg('Укажи причину отказа.')
-        result=await decision(bot,u,x['cid'],False,text[:800]); await state.clear(); return await msg(result,[back('a:queue:0')])
+        result=await decision(bot,u,x['cid'],False,text[:800]); await state.clear(); r=one('SELECT * FROM cases WHERE id=?',(x['cid'],)); return await msg(result,[back(f'a:case:{x["cid"]}' if r and r['status']=='pending' else f'a:qcat:{r["kind"]}:0' if r else 'a:queue:0')])
     if step=='a:payout':
         val=text.replace(' ','');
         if not val.isdigit() or not 0<int(val)<=1000000000: return await msg('Введи сумму целым числом.')
-        await form(bot,u,state,'a:payoutreason','Укажи основание начисления.',target=x['target'],amount=int(val)); return await drop(bot,u,m.message_id)
+        await form(bot,u,state,'a:payoutreason','Укажи основание начисления.',target=x['target'],amount=int(val),return_to=f'a:person:view:{x["target"]}'); return await drop(bot,u,m.message_id)
     if step=='a:payoutreason':
         if not text or len(text)>500 or not person(x['target']): return await msg('Укажи основание до 500 символов.')
-        target=x['target']; pid=write('INSERT INTO payouts(uid,amount,reason,author) VALUES(?,?,?,?)',(target,x['amount'],text,u)).lastrowid; audit(u,f'Начисление #{pid}'); await safe(bot,target,f'Начислено {rub(x["amount"])}\n{text}'); await state.clear(); return await msg('Начисление записано.')
+        target=x['target']; pid=write('INSERT INTO payouts(uid,amount,reason,author) VALUES(?,?,?,?)',(target,x['amount'],text,u)).lastrowid; audit(u,f'Начисление #{pid}'); await notify(bot,target,f'Начислено {rub(x["amount"])}\n{text}'); await state.clear(); await drop(bot,u,m.message_id); return await screen(bot,u,'✅ Начисление записано.',[[('Открыть выплату',f'a:pdetail:{pid}')],back('a:payouts:0')])
+    if step=='a:offconfirm': return await msg(f'Проверь наказание: {x["reason"]} · {rub(x["amount"])}',[[('Подтвердить','a:offconfirm')],back(x.get('_return','a:discipline'))])
+    if step=='a:preview': return await msg('Объявление готово. Нажми «Разослать всем» или вернись назад.',[[('Разослать всем','a:broadcast')],back('admin')])
     if step=='a:news':
         if not text or len(text)>(1000 if m.photo else 4000): return await msg('Укажи текст объявления (до 1000 символов с фото или 4000 без фото).')
         photo=m.photo[-1].file_id if m.photo else None; await state.set_state('a:preview'); await state.update_data(body=text,photo=photo); await screen(bot,u,'📢 Предпросмотр\n'+text,[[('Разослать всем','a:broadcast')],back('admin')],photo); return await drop(bot,u,m.message_id)
@@ -677,7 +973,11 @@ async def maintenance(bot):
                 if await safe(bot,p['uid'],'⚠ Необходимо обновить профиль! Укажи игровой ник на русском. Статик уже сохранён.',rows=[[('Указать ник','nick')]]): write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,p['uid']))
                 await asyncio.sleep(.08)
             for f in allrows("SELECT * FROM fines WHERE status='active' AND reminded=0 AND due<=CURRENT_TIMESTAMP"):
-                if await safe(bot,f['uid'],f'Срок оплаты штрафа #{f["id"]} истёк. Сумма: {rub(f["amount"])}. Открой раздел «Варны и штрафы».'): write('UPDATE fines SET reminded=1 WHERE id=?',(f['id'],))
+                with db:
+                    db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(f['uid'],f'Срок оплаты штрафа #{f["id"]} истёк. Сумма: {rub(f["amount"])}. Открой раздел «Варны и штрафы».')); db.execute('UPDATE fines SET reminded=1 WHERE id=?',(f['id'],))
+                await refresh_notice(bot,f['uid'])
+            for r in allrows('SELECT DISTINCT uid FROM inbox WHERE read_at IS NULL'):
+                await refresh_notice(bot,r['uid']); await asyncio.sleep(.08)
         except Exception as e: log.error('Фоновая проверка: %s',details(e))
         await asyncio.sleep(3600)
 @router.errors()
@@ -685,7 +985,9 @@ async def error(event):
     log.error('Ошибка %s: %s',type(event.exception).__name__,details(event.exception))
     upd=event.update; c=upd.callback_query; m=upd.message or (c.message if c else None)
     if m and m.chat.type=='private':
-        try: await m.bot.send_message(m.chat.id,'Не удалось выполнить действие. Подробности в консоли. /menu — вернуться.')
+        try:
+            await screen(m.bot,m.chat.id,'Не удалось выполнить действие. Подробности в консоли. /menu — вернуться.',[back('admin' if c and (c.data or '').startswith('a:') and admin(m.chat.id) else 'home')])
+            if not c: await drop(m.bot,m.chat.id,m.message_id)
         except TelegramAPIError: pass
     return True
 def setting_exists_v3():
@@ -695,12 +997,16 @@ async def main():
         backup=DB_PATH.with_name(DB_PATH.name+'.before_v3')
         if DB_PATH.exists() and not backup.exists():
             with sqlite3.connect(backup) as dest: db.backup(dest)
-    migrate(); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
+    if not one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leave_periods'"):
+        backup=DB_PATH.with_name(DB_PATH.name+'.before_v32')
+        if DB_PATH.exists() and not backup.exists():
+            with sqlite3.connect(backup) as dest: db.backup(dest)
+    migrate(); migrate_ux(); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
     if not token: raise SystemExit('Токен не указан.')
     bot=Bot(token); dp=Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation()); dp.include_router(router)
     task=None
     try:
-        me=await bot.get_me(); log.info('Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
+        me=await bot.get_me(); log.info('SOKOLENOK 3.2 · Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
         if task:
