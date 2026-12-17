@@ -62,12 +62,51 @@ async def drop(bot,u,mid):
         try: await bot.edit_message_reply_markup(chat_id=u,message_id=mid,reply_markup=None)
         except TelegramAPIError: pass
 notice_locks={}
+
+# SOKOLENOK_NOTICES_V33
+RELEASE_ID = 'roster-v33-2026-12-17'
+RELEASE_BODY = (
+    '🦅 SOKOLENOK | ОБНОВЛЕНИЕ 3.3\n\n'
+    '🔍 Улучшена сверка состава: руководство теперь видит, кто есть в игре, '
+    'но не подтверждён в Telegram, и кто есть в Telegram, но отсутствует в игре.\n\n'
+    '🚪 При подтверждённом выходе из семейного чата активный профиль автоматически '
+    'удаляется из базы. Профили основателей защищены. При возвращении обычному участнику потребуется повторная регистрация.\n\n'
+    '🔔 Просмотренные уведомления исчезают из списка, а когда новых нет, '
+    'служебная карточка в личке удаляется.\n\n'
+    'История операций сохраняется. По результатам сверки из чата автоматически никого не исключаем.'
+)
+
+def enqueue_release_once(bot_id):
+    # The marker and the messages commit in the same transaction. No duplicates on restart.
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS release_notices(bot INTEGER, release TEXT, PRIMARY KEY(bot,release))')
+        if not db.execute('INSERT OR IGNORE INTO release_notices(bot,release) VALUES(?,?)',(bot_id,RELEASE_ID)).rowcount:
+            return False
+        db.execute('INSERT INTO inbox(uid,body) SELECT uid,? FROM people',(RELEASE_BODY,))
+    return True
+
+async def clear_read_card(bot,u,mid):
+    try:
+        await bot.delete_message(u,mid)
+        return True
+    except TelegramBadRequest as e:
+        if 'message to delete not found' in str(e).lower(): return True
+        # Telegram may not allow deleting a message older than 48 hours.
+        try:
+            await bot.edit_message_text('✓ Уведомления просмотрены.',chat_id=u,message_id=mid,reply_markup=None)
+            return True
+        except TelegramBadRequest as err:
+            if 'message is not modified' in str(err).lower() or 'message to edit not found' in str(err).lower(): return True
+        except TelegramAPIError: pass
+    except TelegramAPIError: pass
+    return False
+
 async def refresh_notice(bot,u):
     async with notice_locks.setdefault((bot.id,u),asyncio.Lock()):
         n=unread(u); old=one('SELECT mid FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
         if not n:
             if old:
-                await drop(bot,u,old['mid']); write('DELETE FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
+                if await clear_read_card(bot,u,old['mid']): write('DELETE FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
             return True
         latest=one('SELECT body,photo FROM inbox WHERE uid=? AND read_at IS NULL ORDER BY id DESC LIMIT 1',(u,))
         text=banner('УВЕДОМЛЕНИЯ')+f'\nНепрочитанных: {n}\n\n'+latest['body'][:650]+('\n📎 Есть вложение' if latest['photo'] else '')
@@ -97,14 +136,14 @@ async def notify(bot,u,text,photo=None):
                 except TelegramAPIError: pass
     return result
 async def inbox_view(bot,u,page=0):
-    total=one('SELECT count(*) n FROM inbox WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
-    rs=allrows('SELECT * FROM inbox WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE))
-    rows=[[(('🔵 ' if not r['read_at'] else '✓ ')+r['body'].replace('\n',' ')[:65],f'inote:{r["id"]}:{page}')] for r in rs]
+    total=one('SELECT count(*) n FROM inbox WHERE uid=? AND read_at IS NULL',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
+    rs=allrows('SELECT * FROM inbox WHERE uid=? AND read_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE))
+    rows=[[('🔵 '+r['body'].replace('\n',' ')[:65],f'inote:{r["id"]}:{page}')] for r in rs]
     nav=[]
     if page: nav.append(('◀',f'inbox:{page-1}'))
     if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'inbox:{page+1}'))
-    if unread(u): rows.append([('✓ Прочитать все','ireadall')])
-    await screen(bot,u,banner('УВЕДОМЛЕНИЯ')+f'\nНовых: {unread(u)} · Всего: {total}'+('\nПока пусто.' if not total else ''),rows+[nav,back()])
+    if unread(u): rows.append([('✓ Убрать все','ireadall')])
+    await screen(bot,u,banner('УВЕДОМЛЕНИЯ')+f'\nНовых: {total}'+('\nПока пусто.' if not total else ''),rows+[nav,back()])
 async def notice_view(bot,u,nid,page):
     r=read_notice(u,nid)
     if not r: return await inbox_view(bot,u,page)
@@ -401,9 +440,11 @@ async def groupcheck(m:Message,bot:Bot):
     await m.answer(text)
 
 def can_get_join_link(u):
+    if founder(u): return True
     p=person(u)
     r=one('SELECT * FROM applications WHERE uid=?',(u,))
     return bool((p and p['nick'] and p['gid']) or (r and r['nick'] and r['gid']))
+
 
 async def fresh_join_instructions(bot,u):
     """Use a new request-only link issued by this bot, never a saved legacy link."""
@@ -443,14 +484,29 @@ async def join_req(req:ChatJoinRequest,bot:Bot):
         await safe(bot,req.user_chat_id,banner('ДОБРО ПОЖАЛОВАТЬ')+'\nДля вступления в семью заполни игровой ник и статик. Нажми /start в этом боте. После заполнения дождись решения руководства.')
 @router.chat_member()
 async def member_changed(event:ChatMemberUpdated,bot:Bot):
-    if event.chat.id!=group() or not is_member(event.new_chat_member) or is_member(event.old_chat_member): return
-    u=event.new_chat_member.user.id
+    if event.chat.id!=group(): return
+    m=event.new_chat_member; user=m.user; u=user.id
+    if user.is_bot: return
+    if roster_absent(m):
+        # Confirm current state; a delayed event may arrive after a rejoin.
+        if await roster_group_ready(bot,event.chat.id):
+            if await roster_remove_confirmed(bot,event.chat.id,u):
+                await refresh_admin_panels(bot)
+            elif not person(u):
+                try:
+                    if roster_absent(await bot.get_chat_member(event.chat.id,u)):
+                        roster_forget(event.chat.id,u)
+                except TelegramAPIError: pass
+        return
+    if not is_member(m): return
+    roster_observe(event.chat.id,user)
+    if is_member(event.old_chat_member): return
     async with lock:
         p=person(u)
-        # A manual Telegram approval never approves an unreviewed family profile.
         if p and not one('SELECT 1 FROM applications WHERE uid=?',(u,)):
             err=await tag(bot,u,p['gid'])
             if err: log.info('Статик после вступления %s: %s',u,err)
+
 @router.callback_query(F.message.chat.type=='private')
 async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':')
@@ -829,11 +885,166 @@ async def legacy(m:Message,state:FSMContext,bot:Bot):
             if mat and not a.user.is_bot: n+=write('INSERT OR IGNORE INTO people(uid,gid,rank_since) VALUES(?,?,?)',(a.user.id,mat[1],now())).rowcount
         await screen(bot,u,f'Импортировано: {n}',[back('admin')])
     await drop(bot,u,m.message_id)
+
+# SOKOLENOK_ROSTER_V2
+# Telegram does not expose a complete member enumeration to bots.
+def roster_observed_init():
+    write('CREATE TABLE IF NOT EXISTS roster_observed(chat INTEGER, uid INTEGER, label TEXT, PRIMARY KEY(chat,uid))')
+    write('CREATE TABLE IF NOT EXISTS roster_departed(chat INTEGER, uid INTEGER, gid TEXT, label TEXT, PRIMARY KEY(chat,uid))')
+
+def roster_observe(chat, user):
+    if user.is_bot: return
+    roster_observed_init()
+    label=' '.join(filter(None,[user.first_name,user.last_name]))
+    if user.username: label+=' (@'+user.username+')'
+    write('INSERT OR REPLACE INTO roster_observed VALUES(?,?,?)',(chat,user.id,label[:120]))
+
+def roster_forget(chat,uid):
+    roster_observed_init()
+    write('DELETE FROM roster_observed WHERE chat=? AND uid=?',(chat,uid))
+
+def roster_absent(member):
+    return member.status in ('left','kicked') or (member.status=='restricted' and not member.is_member)
+
+async def roster_group_ready(bot,chat):
+    if not chat: return False
+    try:
+        return (await bot.get_chat_member(chat,bot.id)).status in ('creator','administrator')
+    except TelegramAPIError as e:
+        log.info('Сверка: %s',details(e)); return False
+
+async def roster_remove_confirmed(bot,chat,uid):
+    # Re-check immediately before destructive changes; failures are not departures.
+    async with lock:
+        if chat!=group() or not person(uid) or founder(uid): return False
+        roster_observed_init()
+        try:
+            member=await bot.get_chat_member(chat,uid)
+        except TelegramAPIError as e:
+            log.info('Удаление %s отложено: %s',uid,details(e)); return False
+        if not roster_absent(member): return False
+        p=person(uid)
+        if not p: return False
+        with db:
+            db.execute('INSERT OR REPLACE INTO roster_departed VALUES(?,?,?,?)',(chat,uid,str(p['gid']),name(p)))
+            db.execute("UPDATE cases SET status='cancelled' WHERE uid=? AND status='pending'",(uid,))
+            db.execute('DELETE FROM positions WHERE uid=?',(uid,))
+            db.execute('DELETE FROM grants WHERE uid=?',(uid,))
+            db.execute("UPDATE leave_periods SET ended_at=CURRENT_TIMESTAMP,ended_by=? WHERE ended_at IS NULL AND (end_date IS NULL OR end_date>=?) AND cid IN (SELECT id FROM cases WHERE uid=? AND kind='leave' AND status='approved')",(bot.id,today().isoformat(),uid))
+            db.execute("UPDATE warns SET removed=CURRENT_TIMESTAMP,removed_by=?,removal_reason='Выход из Telegram' WHERE uid=? AND removed IS NULL",(bot.id,uid))
+            # Keep payment/history records, not an active profile or active penalties.
+            db.execute("UPDATE reviews SET status='cancelled' WHERE uid=? AND status='pending'",(uid,))
+            db.execute("UPDATE fines SET status='cancelled',closed_at=CURRENT_TIMESTAMP,closed_by=?,close_reason='Выход из Telegram' WHERE uid=? AND status IN ('active','checking')",(bot.id,uid))
+            for table in ('applications','admins','people','nick_notices'):
+                db.execute('DELETE FROM '+table+' WHERE uid=?',(uid,))
+            db.execute('UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE uid=? AND read_at IS NULL',(uid,))
+            roster_observed_init_inline = 'CREATE TABLE IF NOT EXISTS roster_observed(chat INTEGER, uid INTEGER, label TEXT, PRIMARY KEY(chat,uid))'
+            db.execute(roster_observed_init_inline)
+            db.execute('DELETE FROM roster_observed WHERE chat=? AND uid=?',(chat,uid))
+            db.execute('INSERT INTO auditlog(actor,action) VALUES(?,?)',(bot.id,'Автоудаление из состава Telegram: '+str(uid)))
+        # Invalidate old keyboards without sending any new messages.
+        key=(bot.id,uid)
+        admin_panels.discard(key); home_panels.discard(key)
+        old=one('SELECT mid FROM menus WHERE bot=? AND uid=?',(bot.id,uid))
+        if old:
+            try: await bot.edit_message_reply_markup(chat_id=uid,message_id=old['mid'],reply_markup=None)
+            except TelegramAPIError: pass
+    return True
+
+async def roster_cleanup(bot):
+    chat=group()
+    if not await roster_group_ready(bot,chat): return
+    changed=False
+    for p in allrows('SELECT uid FROM people'):
+        uid=p['uid']
+        try:
+            m=await bot.get_chat_member(chat,uid)
+            if roster_absent(m): changed=await roster_remove_confirmed(bot,chat,uid) or changed
+        except TelegramRetryAfter as e:
+            log.info('Автосверка отложена: %s',details(e)); break
+        except TelegramAPIError as e:
+            log.info('Автосверка %s: %s',uid,details(e))
+        await asyncio.sleep(.08)
+    if changed: await refresh_admin_panels(bot)
+
+
 async def roster(bot,u,text):
+    if not admin(u): return
     ids=text.split()
-    if not ids or not all(re.fullmatch(r'#?[0-9]{1,14}',x) for x in ids): return await screen(bot,u,'Нужен список статиков через пробел.',[back('admin')])
-    cur={x.lstrip('#') for x in ids}; rs=allrows('SELECT * FROM people'); linked={p['gid'] for p in rs}; missing=[p for p in rs if p['gid'] not in cur and not admin(p['uid'])]
-    await screen(bot,u,f'В игре: {len(cur)}\nВ базе: {len(linked)}\nБез привязки: '+(', '.join(sorted(cur-linked)) or 'нет')+'\nЛишние привязки: '+str(len(missing)),[[(name(p),f'a:kickask:{p["uid"]}')] for p in missing[:35]]+[back('admin')])
+    if not ids or not all(re.fullmatch(r'#?[0-9]{1,14}',x) for x in ids):
+        return await screen(bot,u,'Вставь полный список статиков из планшета через пробел или с новой строки.',[back('admin')])
+    chat=group()
+    if not await roster_group_ready(bot,chat):
+        return await screen(bot,u,'Для точной сверки бот должен быть администратором семейной группы.',[back('admin')])
+    cur={x.lstrip('#') for x in ids}
+    roster_observed_init()
+    rs=allrows('SELECT * FROM people')
+    known={p['uid']:p for p in rs}
+    candidates={r['uid']:r['label'] for r in allrows('SELECT uid,label FROM roster_observed WHERE chat=?',(chat,))}
+    # Pending registrations and chat admins may reveal otherwise unknown Telegram users.
+    for r in allrows('SELECT uid FROM applications'): candidates.setdefault(r['uid'],str(r['uid']))
+    try:
+        for a in await bot.get_chat_administrators(chat):
+            if not a.user.is_bot: candidates.setdefault(a.user.id,a.user.full_name)
+    except TelegramAPIError: pass
+    former={r['uid']:r for r in allrows('SELECT * FROM roster_departed WHERE chat=?',(chat,)) if r['uid'] not in known}
+    for uid,r in former.items(): candidates.setdefault(uid,r['label'])
+    for uid,p in known.items(): candidates[uid]=name(p)
+    inside=set(); outside={}; unknown={}; extra=[]; no_binding=[]; checked_users=0; changed=False
+    for uid,label in candidates.items():
+        p=known.get(uid); gid=str(p['gid']) if p and p['gid'] else None
+        former_gid=former[uid]['gid'] if uid in former else None
+        try:
+            m=await bot.get_chat_member(chat,uid)
+            if m.user.is_bot: continue
+            if is_member(m):
+                checked_users+=1; roster_observe(chat,m.user)
+                if gid:
+                    inside.add(gid)
+                    if gid not in cur: extra.append(p)
+                else: no_binding.append(m.user.full_name+' · TG '+str(uid))
+            elif roster_absent(m):
+                if p:
+                    removed=await roster_remove_confirmed(bot,chat,uid)
+                    changed=removed or changed
+                    if gid:
+                        if removed or not person(uid) or founder(uid): outside[gid]=name(p)
+                        else: unknown[gid]=label
+                else:
+                    roster_forget(chat,uid)
+                    if former_gid: outside[former_gid]=label
+            elif gid or former_gid: unknown[gid or former_gid]=label
+        except TelegramAPIError as e:
+            if gid or former_gid: unknown[gid or former_gid]=label
+            log.info('Сверка %s: %s',uid,details(e))
+        await asyncio.sleep(.08)
+    if changed: await refresh_admin_panels(bot)
+    # Unlinked game IDs cannot be proven absent: keep them distinct from known departures.
+    absent=sorted((cur & set(outside))-inside,key=int)
+    unlinked=sorted(cur-inside-set(outside)-set(unknown),key=int)
+    groups=[('🔴 Есть в игре, но нет в группе',[outside[g] for g in absent]),
+            ('❓ Игровые статики без подтверждённой привязки',['#'+g for g in unlinked]),
+            ('🟠 Есть в группе, но нет в игре',[name(p) for p in extra]),
+            ('⚠ Не удалось проверить Telegram',[unknown[g] for g in sorted(set(unknown)&cur-inside,key=int)]),
+            ('👤 В Telegram без привязки',no_binding)]
+    report=banner('СВЕРКА СОСТАВА')+f'\nВ игре: {len(cur)} · В игре и Telegram: {len(cur & inside)}'
+    try:
+        total=await bot.get_chat_member_count(chat)
+        report+=f'\nВсего в Telegram: {total} (с ботами) · Проверено людей в группе: {checked_users}'
+    except TelegramAPIError: pass
+    footer='\n\nСтатики без привязки могут принадлежать людям уже в чате. Telegram не отдаёт боту полный список участников. По списку из игры никого не исключаем.'
+    # One screen, compact for the usual family roster. Explicitly flag truncation.
+    budget=max(0,3650-len(report)-len(footer))
+    for title,items in groups:
+        cap=max(0,budget//len(groups)-len(title)-40); lines=[]; used=0
+        for item in items:
+            line='• '+str(item).replace('\n',' ')[:120]
+            if used+len(line)+1>cap: break
+            lines.append(line); used+=len(line)+1
+        report+=f'\n\n{title}: {len(items)}\n'+('\n'.join(lines) if lines else '— Нет' if not items else '—')
+        if len(lines)<len(items): report+=f'\n… ещё {len(items)-len(lines)}'
+    await screen(bot,u,report+footer,[[(name(p),f'a:kickask:{p["uid"]}')] for p in extra if not admin(p['uid'])][:35]+[back('admin')])
+
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('del','kick'))
 async def legacy_group(m:Message,bot:Bot):
     if m.chat.id!=group() or not m.from_user or not admin(m.from_user.id): return
@@ -843,6 +1054,12 @@ async def legacy_group(m:Message,bot:Bot):
     if admin(target): return
     if m.text.split()[0].split('@')[0]=='/del': await r.delete(); await drop(bot,m.chat.id,m.message_id)
     else: await notify(bot,m.from_user.id,f'Запрошено исключение: {name(person(target))}. Открой «Админ-панель → Участники» и подтверди действие в карточке игрока.')
+
+@router.message(F.chat.type.in_({'group','supergroup'}))
+async def roster_observe_message(m:Message):
+    if m.chat.id==group() and m.from_user and not m.sender_chat:
+        roster_observe(m.chat.id,m.from_user)
+
 
 @router.message(F.chat.type=='private')
 async def input_msg(m:Message,state:FSMContext,bot:Bot):
@@ -968,6 +1185,8 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
 async def maintenance(bot):
     while True:
         try:
+            await roster_cleanup(bot)
+            enqueue_release_once(bot.id)
             expire_warns()
             for p in allrows("SELECT * FROM people WHERE nick='' AND NOT EXISTS(SELECT 1 FROM nick_notices n WHERE n.bot=? AND n.uid=people.uid)",(bot.id,)):
                 if await safe(bot,p['uid'],'⚠ Необходимо обновить профиль! Укажи игровой ник на русском. Статик уже сохранён.',rows=[[('Указать ник','nick')]]): write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,p['uid']))
@@ -976,7 +1195,7 @@ async def maintenance(bot):
                 with db:
                     db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(f['uid'],f'Срок оплаты штрафа #{f["id"]} истёк. Сумма: {rub(f["amount"])}. Открой раздел «Варны и штрафы».')); db.execute('UPDATE fines SET reminded=1 WHERE id=?',(f['id'],))
                 await refresh_notice(bot,f['uid'])
-            for r in allrows('SELECT DISTINCT uid FROM inbox WHERE read_at IS NULL'):
+            for r in allrows('SELECT uid FROM inbox WHERE read_at IS NULL UNION SELECT uid FROM inbox_cards WHERE bot=?',(bot.id,)):
                 await refresh_notice(bot,r['uid']); await asyncio.sleep(.08)
         except Exception as e: log.error('Фоновая проверка: %s',details(e))
         await asyncio.sleep(3600)
@@ -1006,7 +1225,7 @@ async def main():
     bot=Bot(token); dp=Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation()); dp.include_router(router)
     task=None
     try:
-        me=await bot.get_me(); log.info('SOKOLENOK 3.2 · Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
+        me=await bot.get_me(); log.info('SOKOLENOK 3.3 · Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
         if task:
