@@ -44,10 +44,9 @@ def assigned_positions(uid):
 def back(d='home'): return [('◀ Назад',d)]
 def details(e): return re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}','[TOKEN]',str(e))
 def menu_rows(u):
-    rows=[[('👤 Личный кабинет','profile')],[('📈 Достижения и повышения','achievements')],[('⚖ Варны и штрафы','fines'),('💰 Оплата труда','salary')],[('🏖 Отгулы','leave'),('💡 Предложения','idea')],[('📚 Информация о семье','info')]]
-    rows.insert(1,[('👥 Моя семья','family:0')])
-    rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
-    if admin(u): rows.append([('⚙ Админ-панель','admin')])
+    rows=[[('💰 Контракты и вознаграждения','salary')],[('⚖ Штрафы и варны','fines'),('👤 Мой профиль','profile')],[('👥 Моя семья','family:0')]]
+    if unread(u): rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
+    if admin(u): rows.append([('⚙ Управление семьёй','admin')])
     return rows
 async def safe(bot,u,text,photo=None,rows=None,html_mode=False):
     for i in range(2):
@@ -65,13 +64,13 @@ async def drop(bot,u,mid):
 notice_locks={}
 
 # Release announcements: bump BOT_VERSION and update RELEASE_CHANGES for each deployment.
-BOT_VERSION = '3.4'
+BOT_VERSION = '4.0'
 RELEASE_ID = 'version:' + BOT_VERSION
 RELEASE_CHANGES = (
-    '👥 В главном меню появился раздел «Моя семья».\n\n'
-    'В нём — действующие зарегистрированные участники, их игровые ники, статики и ссылки на Telegram. '
-    'Нажми на ник, чтобы открыть профиль.\n\n'
-    'Список доступен только участникам семейного чата.'
+    '💰 Контракты на первом экране. Свой статик подставляется автоматически.\n'
+    '👥 Участников контракта можно выбрать из списка семьи.\n'
+    '⚙ Компактное меню руководства и контроль участия в контрактах.\n'
+    '📋 Еженедельные отчёты отменены: отчёт отправляется после контракта.'
 )
 RELEASE_BODY = f'🦅 SOKOLENOK | ОБНОВЛЕНИЕ {BOT_VERSION}\n\n✅ Бот успешно обновлён!\n\n{RELEASE_CHANGES}'
 
@@ -200,8 +199,9 @@ def form_back(step,data):
     if data.get('return_to'): return data['return_to']
     if step.startswith('a:'): return 'admin'
     if step.startswith('leave:') or step=='case:leave': return 'leave'
-    if step in ('contract','proof'): return {'payment':'fines','appeal':'fines','delay':'fines','salary':'salary','referral':'salary','leave':'leave','idea':'idea'}.get(data.get('kind'),'achievements')
-    if step.startswith('case:'): return {'appeal':'fines','delay':'fines','salary':'salary','referral':'salary','idea':'idea'}.get(step[5:],'home')
+    if step=='contract': return 'reward'
+    if step=='proof': return {'payment':'fines','appeal':'fines','delay':'fines','salary':'salary','referral':'salary','leave':'leave','idea':'family:0','reward':'salary'}.get(data.get('kind'),'achievements')
+    if step.startswith('case:'): return {'appeal':'fines','delay':'fines','salary':'salary','referral':'salary','idea':'family:0'}.get(step[5:],'home')
     return 'home'
 async def form(bot,u,state,step,text,**data):
     dest=form_back(step,data)
@@ -298,7 +298,7 @@ async def family_view(bot,u,page=0):
     nav=[]
     if page: nav.append(('◀',f'family:{page-1}'))
     if page<last: nav.append(('▶',f'family:{page+1}'))
-    await screen(bot,u,text,[nav,[('🔄 Обновить',f'family:{page}')],back()],html_mode=True)
+    await screen(bot,u,text,[nav,[('🔄 Обновить',f'family:{page}')],[('📚 Устав и правила','info'),('💡 Предложение','idea')],back()],html_mode=True)
 
 async def home(bot,u,state):
     await state.clear(); p=person(u)
@@ -338,11 +338,14 @@ async def notice_join(bot,u):
     await refresh_admin_panels(bot)
 def home_text(p):
     if not p: return '<b>🦅 SOKOLENOK</b>\n'+LINE+'\nДобро пожаловать!'
-    return (f'<b>🦅 SOKOLENOK | ГЛАВНОЕ МЕНЮ</b>\n<i>{MOTTO}</i>\n{LINE}\n'
-            f'Привет, <b>{escape(p["nick"] or "Соколенок")}</b>!\n\n'
-            f'🆔 Статик: <b>#{escape(str(p["gid"]))}</b>\n'
-            f'🦅 Должность: <b>{escape(", ".join(assigned_positions(p["uid"])))}</b>\n'
-            f'🎖 Уровень семьи: <b>{p["rank"]} из 11</b>\n{LINE}\nВыбери нужный раздел.')
+    u=p['uid']
+    pay=one("SELECT coalesce(sum(amount),0) s FROM payouts WHERE uid=? AND status='accrued'",(u,))['s']
+    debt=one("SELECT coalesce(sum(amount),0) s FROM fines WHERE uid=? AND status IN ('active','checking')",(u,))['s']
+    pending=one("SELECT count(*) n FROM cases WHERE uid=? AND status='pending'",(u,))['n']
+    return (f'<b>🦅 SOKOLENOK | ГЛАВНОЕ МЕНЮ</b>\n{LINE}\n'
+            f'Привет, <b>{escape(p["nick"] or "Соколенок")}</b>! · #{escape(str(p["gid"]))}\n'
+            f'Уровень: {p["rank"]}/11\n\n💰 К выплате: <b>{rub(pay)}</b>\n⚖ Задолженность: <b>{rub(debt)}</b>\n'
+            f'📥 Заявок на проверке: {pending}')
 def profile_text(p):
     u=p['uid']; pos=', '.join(assigned_positions(u)); w=len(warnings(u)); debt=one("SELECT coalesce(sum(amount),0) s FROM fines WHERE uid=? AND status IN ('active','checking')",(u,))['s']
     return (f'<b>🦅 SOKOLENOK | ЛИЧНЫЙ КАБИНЕТ</b>\n{LINE}\n'
@@ -369,7 +372,7 @@ async def leave_list(bot,u,mode='all',page=0,admin_mode=False,notice=''):
     await screen(bot,u,text,rows+[nav,back('a:leaves' if admin_mode else 'leave')])
 async def admin_leaves(bot,u):
     opts=[('🏖 Сейчас на отгуле','active'),('📅 Запланированы','upcoming'),('⏳ На проверке','pending'),('⚠ Уточнить даты','unknown'),('📂 История','history')]
-    await screen(bot,u,banner('ОТГУЛЫ СОСТАВА')+'\nПериоды учитываются автоматически. Открой запись для управления.',[[(f'{t} ({len(leave_rows(None,k))})',f'a:leavelist:{k}:0')] for t,k in opts]+[back('admin')])
+    await screen(bot,u,banner('ОТГУЛЫ СОСТАВА')+'\nПериоды учитываются автоматически. Открой запись для управления.',[[(f'{t} ({len(leave_rows(None,k))})',f'a:leavelist:{k}:0')] for t,k in opts]+[back('a:members')])
 async def leave_detail(bot,u,cid,admin_mode=False):
     r=next((x for x in leave_rows(None if admin_mode else u) if x['id']==cid),None)
     dest='a:leaves' if admin_mode else 'leave:list:0'
@@ -420,6 +423,32 @@ async def eligible(bot,p):
         if elapsed<days*86400: return f'До подачи осталось {max(1,int((days*86400-elapsed+3599)//3600))} ч.'
     if n==1 and (not p['charter_ack'] or not await in_group(bot,u)): return 'Сначала вступи в общий чат и нажми «Ознакомлен» в уставе.'
     return None
+async def contract_picker(bot,u,state,page=0,notice=''):
+    x=await state.get_data(); idx=x.get('contract'); p=person(u)
+    if not p or not isinstance(idx,int) or not 0<=idx<len(CONTRACTS): return await home(bot,u,state)
+    selected=list(dict.fromkeys([u]+[uid for uid in x.get('selected',[]) if uid!=u and person(uid)]))
+    await state.update_data(selected=selected)
+    rs=allrows('SELECT * FROM people WHERE uid<>? ORDER BY nick COLLATE NOCASE,gid',(u,))
+    page=max(0,min(page,max(0,(len(rs)-1)//PAGE_SIZE)))
+    t,amount=CONTRACTS[idx]
+    text=banner('УЧАСТНИКИ КОНТРАКТА')+f'\n{t} · {rub(amount)}\nТы уже добавлен. Выбрано: {len(selected)}\n'+('\n'+notice+'\n' if notice else '')+'\nВыбери коллег или отправь их статики текстом.'
+    rows=[[('👤 Выполнил один','cp:solo')],[('✅ Продолжить','cp:done')]]
+    rows += [[(('✅ ' if r['uid'] in selected else '➕ ')+name(r),f'cp:toggle:{r["uid"]}:{page}')] for r in rs[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
+    nav=[]
+    if page: nav.append(('◀',f'cp:page:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(rs): nav.append(('▶',f'cp:page:{page+1}'))
+    await screen(bot,u,text,rows+[nav,back('reward')])
+
+async def contract_finish(bot,u,state,selected):
+    x=await state.get_data(); idx=x.get('contract'); selected=list(dict.fromkeys([u]+list(selected)))
+    if not isinstance(idx,int) or not 0<=idx<len(CONTRACTS) or not person(u): return await home(bot,u,state)
+    if len(selected)>30 or any(not person(uid) for uid in selected): return await contract_picker(bot,u,state,notice='Состав изменился. Проверь участников.')
+    t,amount=CONTRACTS[idx]; share,rem=divmod(amount,len(selected))
+    targets=[{'uid':uid,'amount':share+int(j<rem)} for j,uid in enumerate(selected)]
+    body=f'{t} · {rub(amount)}\n'+'\n'.join(f'#{person(z["uid"])["gid"]}: {rub(z["amount"])}' for z in targets)
+    await begin_case(bot,u,state,'reward',body)
+    await state.update_data(targets=targets)
+
 async def proof_screen(bot,u,state):
     x=await state.get_data(); await screen(bot,u,f"{x['body']}\n\nПрикреплено фото: {len(x.get('photos',[]))}/10. Отправь фото в чат, затем нажми «Отправить».",[[('📨 Отправить','submit')],back(form_back('proof',x))])
 async def begin_case(bot,u,state,kind,body,rank=None,ref=None,photos=None):
@@ -428,15 +457,21 @@ async def list_people(bot,u,mode,page=0):
     rs=allrows('SELECT * FROM people ORDER BY nick,gid LIMIT ? OFFSET ?',(PAGE_SIZE,page*PAGE_SIZE)); rows=[[(name(p)+(' · 🏖' if leave_rows(p['uid'],'active') else ''),f'a:person:{mode}:{p["uid"]}')] for p in rs]; nav=[]
     if page: nav.append(('◀',f'a:list:{mode}:{page-1}'))
     if one('SELECT 1 FROM people LIMIT 1 OFFSET ?',((page+1)*PAGE_SIZE,)): nav.append(('▶',f'a:list:{mode}:{page+1}'))
-    await screen(bot,u,'Выбери участника:',rows+[nav,[('🔎 По нику / статику / ID',f'a:search:{mode}')],back('admin')])
+    await screen(bot,u,'Выбери участника:',rows+[nav,[('🔎 По нику / статику / ID',f'a:search:{mode}')],back({'view':'a:members','role':'a:roles','fine':'a:discipline','payout':'a:payouts:0'}.get(mode,'admin'))])
 def admin_rows(u):
-    rows=[[('👥 Участники','a:list:view:0'),(f'📥 Заявки ({queue_count()})','a:queue:0')],[('⚖ Дисциплина','a:discipline'),('💰 Выплаты','a:payouts:0')],[('🏖 Отгулы ('+str(len(leave_rows(None,'active')))+')','a:leaves')],[('📢 Объявление','a:news'),('📝 Редактировать разделы','a:info')],[('🔍 Сверка состава','a:roster'),('🏷 Обновить статики','a:tags')]]
+    return [[(f'📥 Заявки ({queue_count()})','a:queue:0')],[('👥 Личный состав','a:members'),('💰 Финансы','a:payouts:0')],[('⚖ Дисциплина','a:discipline'),('📊 Участие в контрактах','a:contrib:7:all:0')],[('📢 Объявление','a:news'),('⚙ Настройки','a:settings')],back()]
+
+async def admin_members(bot,u):
+    await screen(bot,u,banner('ЛИЧНЫЙ СОСТАВ'),[[('👥 Участники','a:list:view:0')],[('🔍 Сверка состава','a:roster'),('🏷 Статики','a:tags')],[(f'🏖 Отгулы ({len(leave_rows(None,"active"))})','a:leaves'),('⚠ Профили','a:profiles:0')],back('admin')])
+
+async def admin_settings(bot,u):
+    rows=[[('📝 Редактировать разделы','a:info')]]
     if u==owner(): rows.append([('🔑 Управление админами','a:roles')])
-    return rows+[back()]
+    await screen(bot,u,banner('НАСТРОЙКИ'),rows+[back('admin')])
 async def admin_home(bot,u):
     await screen(bot,u,banner('УПРАВЛЕНИЕ СЕМЬЁЙ')+'\n⚙ Панель руководства\nВыбери действие.',admin_rows(u),panel=True)
     await refresh_admin_panels(bot)
-async def admin_person(bot,u,state,mode,target):
+async def admin_person(bot,u,state,mode,target,return_to=None):
     p=person(target)
     if not p: return await screen(bot,u,'Участник не найден.',[back('a:roster' if mode=='roster' else 'admin')])
     if mode=='fine': return await screen(bot,u,'Нарушение: '+name(p),[[(t,f'a:off:{target}:{i}')] for i,(t,_,_) in enumerate(OFFENSES)]+[back('admin')])
@@ -444,7 +479,7 @@ async def admin_person(bot,u,state,mode,target):
     if mode=='role':
         if u!=owner(): return
         return await screen(bot,u,name(p)+'\n'+('Есть доступ' if admin(target) else 'Нет доступа'),[[('Выдать',f'a:grant:{target}'),('Отозвать',f'a:revoke:{target}')],back('a:roles')])
-    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:finelist:{target}:0'),('Обновить статик',f'a:tag:{target}')],[('Отгулы',f'a:personleaves:{target}')],[('Исключить',f'a:kickask:{target}')],back('a:roster' if mode=='roster' else 'a:list:view:0')]
+    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:finelist:{target}:0'),('Обновить статик',f'a:tag:{target}')],[('Отгулы',f'a:personleaves:{target}')],[('Исключить',f'a:kickask:{target}')],back(return_to or ('a:roster' if mode=='roster' else 'a:list:view:0'))]
     if mode=='roster':
         rows[-2]=[('Исключить',f'a:kickask:{target}:roster')]
     elif mode=='view' and roster_snapshot(bot,u):
@@ -490,6 +525,7 @@ async def decision(bot,u,cid,yes,reason=''):
 @router.message(F.chat.type=='private',CommandStart())
 @router.message(F.chat.type=='private',Command('menu','cancel'))
 async def start(m:Message,state:FSMContext,bot:Bot):
+    record_activity(bot,m.from_user.id)
     await home(bot,m.from_user.id,state); await drop(bot,m.chat.id,m.message_id)
     await refresh_notice(bot,m.from_user.id)
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('chatid'))
@@ -576,6 +612,7 @@ async def member_changed(event:ChatMemberUpdated,bot:Bot):
 @router.callback_query(F.message.chat.type=='private')
 async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':')
+    record_activity(bot,u)
     if parts[0] in ('inbox','inote','iphoto','ireadall') and await state.get_state():
         # Do not silently discard a draft when a notification arrives.
         try: await c.answer('Сначала заверши действие или нажми «Назад» в меню.',show_alert=True)
@@ -599,15 +636,15 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         if not admin(u): return await home(bot,u,state)
         if parts[1:2] and parts[1] in ('roles','grant','revoke','roleid') and u!=owner(): return await home(bot,u,state)
     elif d not in ('home','register','nick','submit','joinlink') and not p: return await home(bot,u,state)
-    if d not in ('submit','a:broadcast','a:offconfirm','leave:send'): await state.clear()
+    if d not in ('submit','a:broadcast','a:offconfirm','leave:send') and parts[0]!='cp': await state.clear()
     if d=='home': return await home(bot,u,state)
     if d=='joinlink': return await show_join_link(bot,u,state)
     if d in ('nick','register'): return await form(bot,u,state,'nick' if p else 'regnick','Напиши игровой ник на русском, например Иван Иванов.')
     if d=='profile':
         expire_warns()
-        return await screen(bot,u,profile_text(p),[[('📈 Достижения и повышения','achievements')],[('💸 Мои выплаты','mypays'),('⚖ Варны и штрафы','fines')],[('🏖 Мои отгулы','leave'),('✏ Изменить ник','nick')],[('📂 Все мои заявки','history')],back()],html_mode=True)
+        return await screen(bot,u,profile_text(p),[[('📈 Повышение','achievements')],[('🏖 Мои отгулы','leave'),('✏ Изменить ник','nick')],[('📂 Все мои заявки','history')],back()],html_mode=True)
     if parts[0]=='family': return await family_view(bot,u,int(parts[1]) if len(parts)>1 and parts[1].isdigit() else 0)
-    if d=='info': return await screen(bot,u,banner('ИНФОРМАЦИЯ О СЕМЬЕ')+'\nУстав, обязанности и действующие регламенты.',[[(title,'section:'+key)] for key,(title,_) in SECTIONS.items()]+[back()])
+    if d=='info': return await screen(bot,u,banner('ИНФОРМАЦИЯ О СЕМЬЕ')+'\nУстав, обязанности и действующие регламенты.',[[(title,'section:'+key)] for key,(title,_) in SECTIONS.items()]+[back('family:0')])
     if parts[0]=='section':
         k=parts[1]; title,chs=SECTIONS[k]; rows=[[(t,'chapter:'+key)] for key,(t,_) in chs.items()]
         if k=='charter': rows.append([('✅ Ознакомлен с уставом','ack')])
@@ -620,14 +657,31 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         return await screen(bot,u,t,[back('chapter:'+k)],r['photo'] if r else None)
     if d=='ack':
         write('UPDATE people SET charter_ack=? WHERE uid=?',(now(),u)); return await screen(bot,u,'✅ Ознакомление с уставом записано.',[[('Подать на повышение','promo')],back('section:charter')])
-    if d=='achievements': return await screen(bot,u,banner('ДОСТИЖЕНИЯ И ПОВЫШЕНИЯ')+'\n🎖 Уровень семьи: '+str(p['rank'])+' из 11\n\nТвой вклад определяет твой рост.',[[('⬆ Подать на повышение','promo')],[('💵 Отчёт на вознаграждение','reward')],[('📂 История заявок','history')],[('📜 Правила повышения','section:promotion')],back()])
+    if d=='achievements': return await screen(bot,u,banner('ДОСТИЖЕНИЯ И ПОВЫШЕНИЯ')+'\n🎖 Уровень семьи: '+str(p['rank'])+' из 11\n\nТвой вклад определяет твой рост.',[[('⬆ Подать на повышение','promo')],[('📜 Правила повышения','section:promotion')],back('profile')])
     if d=='promo':
         err=await eligible(bot,p)
         if err: return await screen(bot,u,err,[back('achievements')])
         if one("SELECT 1 FROM cases WHERE uid=? AND kind='promotion' AND status='pending'",(u,)): return await screen(bot,u,'Заявка уже рассматривается.',[back('achievements')])
         return await begin_case(bot,u,state,'promotion',f'{name(p)}\nУровень {p["rank"]} → {p["rank"]+1}\nУсловия: {PROMOS[p["rank"]][1]}',rank=p['rank'])
-    if d=='reward': return await screen(bot,u,'Выбери выполненный контракт:',[[(f'{t} · {rub(a)}',f'contract:{i}')] for i,(t,a) in enumerate(CONTRACTS)]+[back('achievements')])
-    if parts[0]=='contract': return await form(bot,u,state,'contract','Введи статики всех участников через пробел (включая себя). Если выполнял один — напиши свой статик.',contract=int(parts[1]))
+    if d=='reward': return await screen(bot,u,'Выбери выполненный контракт:',[[(f'{t} · {rub(a)}',f'contract:{i}')] for i,(t,a) in enumerate(CONTRACTS)]+[back('salary')])
+    if parts[0]=='contract':
+        idx=int(parts[1])
+        if not 0<=idx<len(CONTRACTS): return await home(bot,u,state)
+        await state.set_state('contract'); await state.update_data(contract=idx,selected=[u],_return='reward')
+        return await contract_picker(bot,u,state)
+    if parts[0]=='cp':
+        if await state.get_state()!='contract': return await home(bot,u,state)
+        x=await state.get_data(); selected=list(dict.fromkeys(x.get('selected',[])))
+        if parts[1]=='toggle':
+            target=int(parts[2]); page=int(parts[3])
+            if target!=u and person(target):
+                if target in selected: selected.remove(target)
+                elif len(selected)<30: selected.append(target)
+            await state.update_data(selected=selected)
+            return await contract_picker(bot,u,state,page)
+        if parts[1]=='page': return await contract_picker(bot,u,state,int(parts[2]))
+        if parts[1]=='solo': return await contract_finish(bot,u,state,[u])
+        if parts[1]=='done': return await contract_finish(bot,u,state,selected)
     if d=='leave': return await leave_home(bot,u)
     if d=='leave:new':
         return await screen(bot,u,banner('ОФОРМЛЕНИЕ ОТГУЛА')+'\nВыбери период или укажи даты вручную.',[[('Сегодня','leave:quick:1'),('2 дня','leave:quick:2'),('3 дня','leave:quick:3')],[('7 дней','leave:quick:7'),('📅 Свои даты','leave:dates')],back('leave')])
@@ -645,9 +699,10 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         x=await state.get_data(); cid=create_leave(u,x['start'],x['end'],x['reason']); await state.clear()
         if cid: await notice_case(bot,cid)
         return await leave_home(bot,u,f'✅ Заявка №{cid} отправлена.' if cid else 'Период пересекается с другой заявкой или дата уже прошла.')
-    if d in ('idea','salaryreport','referral'):
-        k={'leave':'leave','idea':'idea','salaryreport':'salary','referral':'referral'}[d]; prompts={'leave':'Укажи даты начала и окончания отгула и причину.','idea':'Опиши своё предложение.','salary':'Опиши работу за неделю.','referral':'Укажи ник и статик приглашённого участника.'}; return await form(bot,u,state,'case:'+k,prompts[k])
-    if d=='salary': return await screen(bot,u,banner('ОПЛАТА ТРУДА')+'\nРеальный вклад — реальные игровые вознаграждения.',[[('📜 Расценки и регламент','section:payroll')],[('📂 Мои выплаты','mypays')],[('📋 Отчёт за неделю','salaryreport'),('🤝 Приглашение','referral')],back()])
+    if d=='salaryreport': return await screen(bot,u,'Еженедельные отчёты отменены. Отправляй отчёт сразу после контракта.',[[('Сдать контракт','reward')],back('salary')])
+    if d in ('idea','referral'):
+        k=d; prompts={'idea':'Опиши своё предложение.','referral':'Укажи ник и статик приглашённого участника.'}; return await form(bot,u,state,'case:'+k,prompts[k])
+    if d=='salary': return await screen(bot,u,banner('КОНТРАКТЫ И ВОЗНАГРАЖДЕНИЯ')+'\nОтчёт отправляется сразу после выполнения контракта.',[[('➕ Сдать контракт','reward')],[('💸 Мои выплаты','mypays'),('📂 Мои заявки','history')],[('📜 Расценки','section:payroll'),('🤝 Приглашение','referral')],back()])
     if d=='mypays' or parts[0]=='mypays':
         page=int(parts[1]) if len(parts)>1 else 0
         total=one('SELECT count(*) n FROM payouts WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
@@ -662,7 +717,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         page=int(parts[1]) if len(parts)>1 else 0; total=one('SELECT count(*) n FROM cases WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE))); rs=allrows('SELECT * FROM cases WHERE uid=? ORDER BY id DESC LIMIT ? OFFSET ?',(u,PAGE_SIZE,page*PAGE_SIZE)); nav=[]
         if page: nav.append(('◀',f'history:{page-1}'))
         if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'history:{page+1}'))
-        return await screen(bot,u,banner('МОИ ЗАЯВКИ')+f'\nВсего: {total}',[[(f'#{r["id"]} · {KINDS.get(r["kind"])} · {STAT.get(r["status"])}',f'mycase:{r["id"]}:{page}')] for r in rs]+[nav,back('achievements')])
+        return await screen(bot,u,banner('МОИ ЗАЯВКИ')+f'\nВсего: {total}',[[(f'#{r["id"]} · {KINDS.get(r["kind"])} · {STAT.get(r["status"])}',f'mycase:{r["id"]}:{page}')] for r in rs]+[nav,back('profile')])
     if parts[0]=='mycase':
         cid,page=int(parts[1]),int(parts[2]); r=one('SELECT * FROM cases WHERE uid=? AND id=?',(u,cid))
         if not r: return await screen(bot,u,'Заявка не найдена.',[back(f'history:{page}')])
@@ -711,6 +766,8 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='submit':
         if await state.get_state()!='proof' or not p: return await home(bot,u,state)
         x=await state.get_data(); k=x['kind']; photos=x['photos']; rnk=x.get('rank'); ref=x.get('ref')
+        if k=='reward' and (not x.get('targets') or any(not person(t['uid']) for t in x['targets'])):
+            await state.clear(); return await screen(bot,u,'Состав контракта изменился. Выбери участников заново.',[[('Сдать контракт','reward')],back('salary')])
         if k in ('payment','reward','salary') or (k=='promotion' and rnk!=1):
             if not photos: return await proof_screen(bot,u,state)
         if k in ('appeal','delay') and not one("SELECT 1 FROM fines WHERE uid=? AND id=? AND status IN ('active','checking')",(u,ref)): return await screen(bot,u,'Штраф уже закрыт.',[back('fines')])
@@ -731,6 +788,14 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='admin': return await admin_home(bot,u)
     if parts[0]!='a': return await home(bot,u,state)
     a=parts[1]
+    if a=='members': return await admin_members(bot,u)
+    if a=='settings': return await admin_settings(bot,u)
+    if a=='reports': return await contribution_view(bot,u,7,'all',0)
+    if a=='contrib': return await contribution_view(bot,u,int(parts[2]),parts[3],int(parts[4]))
+    if a=='conperson': return await contribution_person(bot,u,int(parts[2]),int(parts[3]),parts[4],int(parts[5]))
+    if a=='activity': return await control_stats(bot,u,int(parts[2]))
+    if a=='profiles': return await control_profiles(bot,u,int(parts[2]))
+    if a=='paidlist': return await control_paid(bot,u,int(parts[2]))
     if a=='discipline': return await discipline_home(bot,u)
     if a=='finelist': return await fine_list(bot,u,parts[2],int(parts[3]))
     if a=='finedetail': return await fine_detail(bot,u,int(parts[2]),parts[3],int(parts[4]))
@@ -765,17 +830,19 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         rows=[[(f'#{r["id"]} · {name(person(r["uid"]))} · {rub(r["amount"])}',f'a:pdetail:{r["id"]}')] for r in rs]; nav=[]
         if page: nav.append(('◀',f'a:payouts:{page-1}'))
         if (page+1)*PAGE_SIZE<total['n']: nav.append(('▶',f'a:payouts:{page+1}'))
-        return await screen(bot,u,banner('ВЫПЛАТЫ')+f'\nК выплате: {rub(total["s"])} · {total["n"]} начислений',[[('➕ Начислить','a:list:payout:0')]]+rows+[nav,back('admin')])
+        return await screen(bot,u,banner('ВЫПЛАТЫ')+f'\nК выплате: {rub(total["s"])} · {total["n"]} начислений',[[('➕ Начислить','a:list:payout:0')],[('✅ История выплат','a:paidlist:0')]]+rows+[nav,back('admin')])
     if a=='pdetail':
         r=one('SELECT * FROM payouts WHERE id=?',(int(parts[2]),))
         if not r: return await screen(bot,u,'Выплата не найдена.',[back('a:payouts:0')])
         rows=[[('✅ Подтвердить выплату',f'a:paid:{r["id"]}')]] if r['status']=='accrued' else []
-        return await screen(bot,u,banner('ВЫПЛАТА')+f'\n{name(person(r["uid"]))}\n{rub(r["amount"])} · {STAT.get(r["status"])}\n{r["reason"]}',rows+[back('a:payouts:0')])
+        return await screen(bot,u,banner('ВЫПЛАТА')+f'\n{name(person(r["uid"]))}\n{rub(r["amount"])} · {STAT.get(r["status"])}\n{r["reason"]}'+('\nВыплачено: '+str(r['paid'])+' UTC' if r['paid'] else ''),rows+[back('a:paidlist:0' if r['status']=='paid' else 'a:payouts:0')])
     if a=='list':
         if parts[2]=='role' and u!=owner(): return
         return await list_people(bot,u,parts[2],int(parts[3]))
     if a=='search': return await form(bot,u,state,'a:search','Введи игровой ник, статик или tg:Telegram ID.',mode=parts[2],return_to=f'a:list:{parts[2]}:0')
-    if a=='person': return await admin_person(bot,u,state,parts[2],int(parts[3]))
+    if a=='person':
+        if parts[2]=='contrib': return await admin_person(bot,u,state,'contrib',int(parts[3]),return_to='a:conperson:'+':'.join(parts[3:]))
+        return await admin_person(bot,u,state,parts[2],int(parts[3]))
     if a=='roles': return await screen(bot,u,'🔑 Доступ к админке\nОснователи защищены.\nДополнительные админы: '+(', '.join(str(r['uid']) for r in allrows('SELECT * FROM admins')) or 'нет'),[[('Выбрать участника','a:list:role:0'),('По Telegram ID','a:roleid')],back('admin')])
     if a=='roleid': return await form(bot,u,state,'a:roleid','Введи Telegram ID участника.')
     if a in ('grant','revoke'):
@@ -1141,7 +1208,7 @@ async def roster(bot,u,text):
         report+=f'\n\n{title}: {len(items)}\n'+('\n'.join(lines) if lines else '— Нет' if not items else '—')
         if len(lines)<len(items): report+=f'\n… ещё {len(items)-len(lines)}'
     rows=[[(name(p),f'a:person:roster:{p["uid"]}')] for p in extra][:35]
-    rows += [[('🔄 Обновить сверку','a:rosterrefresh'),('📝 Новый список','a:rosternew')],back('admin')]
+    rows += [[('🔄 Обновить сверку','a:rosterrefresh'),('📝 Новый список','a:rosternew')],back('a:members')]
     report=report+footer+'\n\nСверка (UTC): '+now()
     roster_save(bot,u,' '.join(sorted(cur,key=lambda g:(int(g),g))),report,rows)
     await screen(bot,u,report,rows)
@@ -1165,6 +1232,7 @@ async def roster_observe_message(m:Message):
 @router.message(F.chat.type=='private')
 async def input_msg(m:Message,state:FSMContext,bot:Bot):
     u=m.from_user.id; step=await state.get_state(); x=await state.get_data(); text=(m.text or m.caption or '').strip(); p=person(u)
+    record_activity(bot,u)
     async def msg(t,rows=None):
         current=await state.get_state(); data=await state.get_data(); dest=data.get('_return') or x.get('_return') or form_back(step or '',x)
         await screen(bot,u,t,rows or [back(dest)]); await drop(bot,u,m.message_id)
@@ -1213,12 +1281,12 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
         await state.update_data(photos=photos); await proof_screen(bot,u,state); return await drop(bot,u,m.message_id)
     if step=='contract':
         ids=list(dict.fromkeys(text.replace('#','').split()))
-        if not p or not ids or p['gid'] not in ids or len(ids)>30 or any(not by_static(i) for i in ids): return await msg('Укажи статики зарегистрированных участников, включая свой.')
-        t,amount=CONTRACTS[x['contract']]; share,rem=divmod(amount,len(ids))
-        # Сохраняем состав и точные суммы. Остаток в 1 ₽ распределяется по порядку списка.
-        targets=[{'uid':by_static(i)['uid'],'amount':share+int(j<rem)} for j,i in enumerate(ids)]
-        await begin_case(bot,u,state,'reward',f'{t} · {rub(amount)}\n'+ '\n'.join(f'#{i}: {rub(targets[j]["amount"])}' for j,i in enumerate(ids)),ref=None)
-        await state.update_data(targets=targets); return await drop(bot,u,m.message_id)
+        if not p or not ids or any(not by_static(i) for i in ids):
+            await drop(bot,u,m.message_id); return await contract_picker(bot,u,state,notice='Не нашёл один из статиков. Выбери участников кнопками или введи корректные статики.')
+        chosen=list(dict.fromkeys([u]+[by_static(i)['uid'] for i in ids]))
+        if len(chosen)>30:
+            await drop(bot,u,m.message_id); return await contract_picker(bot,u,state,notice='Максимум 30 участников.')
+        await drop(bot,u,m.message_id); return await contract_finish(bot,u,state,chosen)
     if step and step.startswith('case:'):
         if not p or not text or len(text)>1800: return await msg('Нужен текст до 1800 символов.')
         k=step.split(':')[1]; photos=[{'file':m.photo[-1].file_id,'unique':m.photo[-1].file_unique_id}] if m.photo else []
@@ -1283,6 +1351,128 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
         await roster(bot,u,text); await state.clear(); return await drop(bot,u,m.message_id)
     await home(bot,u,state); await drop(bot,u,m.message_id)
 
+# Weekly oversight; timestamps in cases are UTC, week boundaries use FAMILY_TZ.
+def control_schema():
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS control_activity(bot INTEGER, uid INTEGER, day TEXT, last_seen TEXT, PRIMARY KEY(bot,uid,day))')
+        db.execute('CREATE TABLE IF NOT EXISTS control_reminders(bot INTEGER, uid INTEGER, week TEXT, kind TEXT, PRIMARY KEY(bot,uid,week,kind))')
+
+def record_activity(bot,u):
+    write('INSERT INTO control_activity(bot,uid,day,last_seen) VALUES(?,?,?,?) ON CONFLICT(bot,uid,day) DO UPDATE SET last_seen=excluded.last_seen',(bot.id,u,today().isoformat(),now()))
+
+def control_week(offset=0):
+    day=today(); start=day-timedelta(days=day.weekday()+7*offset); end=start+timedelta(days=7)
+    def utc(d): return datetime(d.year,d.month,d.day,tzinfo=TZ).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    return start,end,utc(start),utc(end)
+
+def control_people():
+    return [p for p in allrows('SELECT * FROM people ORDER BY nick COLLATE NOCASE,gid') if not founder(p['uid'])]
+
+CONTRIB_LABELS={'active':'✅ Есть контракты','pending':'⏳ На проверке','leave':'🏖 Отгул','idle':'⚠ Нет подтверждений'}
+def contribution_data(days):
+    days=days if days in (7,14,30) else 7
+    lo=(datetime.now(timezone.utc)-timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+    # Count distinct cases per person, including teammates even if someone else submitted.
+    data={}
+    for r in allrows("""WITH participation AS (
+        SELECT cid,uid FROM reward_split UNION SELECT id,uid FROM cases WHERE kind='reward'
+    ) SELECT x.uid,
+        SUM(CASE WHEN c.status='approved' AND c.created>=? THEN 1 ELSE 0 END) AS approved,
+        SUM(CASE WHEN c.status='pending' THEN 1 ELSE 0 END) AS pending,
+        MAX(CASE WHEN c.status='approved' THEN c.created END) AS last,
+        SUM(CASE WHEN c.status='approved' AND c.created>=? THEN coalesce(rs.amount,0) ELSE 0 END) AS amount
+      FROM participation x JOIN cases c ON c.id=x.cid AND c.kind='reward'
+      LEFT JOIN reward_split rs ON rs.cid=x.cid AND rs.uid=x.uid GROUP BY x.uid""",(lo,lo)):
+        data[r['uid']]=dict(r)
+    out=[]
+    for p in control_people():
+        r=data.get(p['uid'],{'approved':0,'pending':0,'last':None,'amount':0})
+        status='leave' if leave_rows(p['uid'],'active') else 'active' if r['approved'] else 'pending' if r['pending'] else 'idle'
+        out.append((p,status,r))
+    out.sort(key=lambda t:({'idle':0,'pending':1,'leave':2,'active':3}[t[1]],t[2]['last'] or '',t[0]['nick'] or ''))
+    return out
+
+async def contribution_view(bot,u,days=7,mode='all',page=0):
+    if not admin(u): return
+    days=days if days in (7,14,30) else 7
+    if mode not in ('all',*CONTRIB_LABELS): mode='all'
+    data=contribution_data(days); selected=[t for t in data if mode=='all' or mode==t[1]]
+    page=max(0,min(page,max(0,(len(selected)-1)//PAGE_SIZE)))
+    counts={k:sum(t[1]==k for t in data) for k in CONTRIB_LABELS}
+    text=banner('УЧАСТИЕ В КОНТРАКТАХ')+f'\nПоследние {days} дней\n'+'\n'.join(f'{CONTRIB_LABELS[k]}: {v}' for k,v in counts.items())+'\n\nТолько данные заявок бота. Нет подтверждений ≠ нет активности в игре. Основатели не учитываются.'
+    rows=[[(f'{n} дн.'+(' ✓' if n==days else ''),f'a:contrib:{n}:{mode}:0') for n in (7,14,30)],[( 'Все','a:contrib:'+str(days)+':all:0'),('⚠ Нет контрактов',f'a:contrib:{days}:idle:0')],[( '⏳ Проверка',f'a:contrib:{days}:pending:0'),('🏖 Отгул',f'a:contrib:{days}:leave:0')],[( '✅ Активные',f'a:contrib:{days}:active:0')]]
+    for p,k,r in selected[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+        rows.append([(f'{CONTRIB_LABELS[k].split()[0]} {name(p)} · {r["approved"]} к.',f'a:conperson:{p["uid"]}:{days}:{mode}:{page}')])
+    nav=[]
+    if page: nav.append(('◀',f'a:contrib:{days}:{mode}:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(selected): nav.append(('▶',f'a:contrib:{days}:{mode}:{page+1}'))
+    if not selected: text+='\nВ этой категории никого.'
+    await screen(bot,u,text,rows+[nav,[('📱 Активность в боте','a:activity:0')],back('admin')])
+
+async def contribution_person(bot,u,uid,days,mode,page):
+    if not admin(u): return
+    dest=f'a:contrib:{days}:{mode}:{page}'
+    item=next((x for x in contribution_data(days) if x[0]['uid']==uid),None)
+    if not item: return await screen(bot,u,'Участник не найден.',[back(dest)])
+    p,k,r=item
+    text=banner('ВКЛАД УЧАСТНИКА')+f'\n{name(p)}\n{CONTRIB_LABELS[k]}\nПринято за {days} дней: {r["approved"]}\nНа проверке (всего): {r["pending"]}\nНачислено по этим контрактам: {rub(r["amount"])}\nПоследний подтверждённый отчёт: '+(r['last']+' UTC' if r['last'] else 'нет данных')+'\n'+leave_summary(uid)+'\n\nУчитывай дату вступления и другие обязанности участника.'
+    await screen(bot,u,text,[[('👤 Профиль участника',f'a:person:contrib:{uid}:{days}:{mode}:{page}')],back(dest)])
+
+async def control_stats(bot,u,page=0):
+    if not admin(u): return
+    start,end,lo,hi=control_week(); ps=allrows('SELECT * FROM people ORDER BY nick COLLATE NOCASE,gid'); data=[]
+    for p in ps:
+        uid=p['uid']; a=one('SELECT count(*) n,max(last_seen) last FROM control_activity WHERE bot=? AND uid=? AND day>=? AND day<?',(bot.id,uid,start.isoformat(),end.isoformat())); last=one('SELECT max(last_seen) last FROM control_activity WHERE bot=? AND uid=?',(bot.id,uid))['last']; count=one('SELECT count(*) n FROM cases WHERE uid=? AND created>=? AND created<?',(uid,lo,hi))['n']; data.append((p,a['n'],last,count))
+    data.sort(key=lambda t:(-t[1],-t[3],t[0]['nick'] or ''))
+    page=max(0,min(page,max(0,(len(data)-1)//PAGE_SIZE))); nav=[]
+    if page: nav.append(('◀',f'a:activity:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(data): nav.append(('▶',f'a:activity:{page+1}'))
+    text=banner('АКТИВНОСТЬ В БОТЕ')+f'\nЗа текущую неделю: {sum(bool(d) for _,d,_,_ in data)}/{len(data)} заходили.\nУчёт посещений с версии 3.5. Не показатель активности в игре.\n'
+    for p,days,last,count in data[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+        text+=f'\n{name(p)}\nДней в боте: {days} · заявок: {count}\nПоследнее действие: {last+" UTC" if last else "нет данных"}\n'
+    await screen(bot,u,text,[nav,back('a:contrib:7:all:0')])
+
+async def control_profiles(bot,u,page=0):
+    if not admin(u): return
+    roster_observed_init(); rows_data=[]; known=set()
+    for p in allrows("SELECT * FROM people WHERE coalesce(nick,'')='' OR coalesce(gid,'')='' ORDER BY uid"):
+        known.add(p['uid']); rows_data.append((p['uid'],name(p)+' · неполный профиль'))
+    for p in allrows('SELECT * FROM applications ORDER BY uid'):
+        if p['uid'] not in known:
+            known.add(p['uid']); rows_data.append((p['uid'],f"{p['nick'] or 'Без ника'} · #{p['gid'] or '—'} · анкета не одобрена"))
+    for p in allrows('SELECT * FROM roster_observed WHERE chat=? AND NOT EXISTS(SELECT 1 FROM people WHERE uid=roster_observed.uid) ORDER BY label',(group(),)):
+        if p['uid'] not in known:
+            known.add(p['uid']); rows_data.append((p['uid'],p['label']+' · замечен в чате, без профиля'))
+    page=max(0,min(page,max(0,(len(rows_data)-1)//PAGE_SIZE))); nav=[]
+    if page: nav.append(('◀',f'a:profiles:{page-1}'))
+    if (page+1)*PAGE_SIZE<len(rows_data): nav.append(('▶',f'a:profiles:{page+1}'))
+    lines=[f'• {label} (TG {uid})' for uid,label in rows_data[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
+    await screen(bot,u,banner('ПРОФИЛИ')+f'\nТребуют внимания: {len(rows_data)}\n'+('\n'.join(lines) or 'Все известные профили заполнены.')+'\nTelegram не отдаёт полный список участников; неизвестные боту люди могут отсутствовать.',[nav,back('a:members')])
+
+async def control_paid(bot,u,page=0):
+    if not admin(u): return
+    total=one("SELECT count(*) n,coalesce(sum(amount),0) s FROM payouts WHERE status='paid'")
+    page=max(0,min(page,max(0,(total['n']-1)//PAGE_SIZE))); rs=allrows("SELECT * FROM payouts WHERE status='paid' ORDER BY paid DESC,id DESC LIMIT ? OFFSET ?",(PAGE_SIZE,page*PAGE_SIZE)); nav=[]
+    if page: nav.append(('◀',f'a:paidlist:{page-1}'))
+    if (page+1)*PAGE_SIZE<total['n']: nav.append(('▶',f'a:paidlist:{page+1}'))
+    rows=[[(f'#{r["id"]} · {name(person(r["uid"]))} · {rub(r["amount"])}',f'a:pdetail:{r["id"]}')] for r in rs]
+    await screen(bot,u,banner('ПОДТВЕРЖДЁННЫЕ ВЫПЛАТЫ')+f'\nВсего выплачено: {rub(total["s"])} · {total["n"]} записей',rows+[nav,back('a:payouts:0')])
+
+def control_reminder(bot,uid,week,kind,body):
+    # Persist marker and inbox together. Normal inbox maintenance retries delivery.
+    with db:
+        if not db.execute('INSERT OR IGNORE INTO control_reminders VALUES(?,?,?,?)',(bot.id,uid,week,kind)).rowcount: return False
+        db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(uid,body))
+    return True
+
+async def control_maintenance(bot):
+    start,end,_,_=control_week(); week=start.isoformat()
+    # Only DM accounts that have started the bot / have a known profile or application.
+    for p in allrows("SELECT uid FROM people WHERE coalesce(nick,'')='' OR coalesce(gid,'')='' UNION SELECT uid FROM applications WHERE coalesce(nick,'')='' OR coalesce(gid,'')='' UNION SELECT DISTINCT a.uid FROM control_activity a WHERE a.bot=? AND NOT EXISTS(SELECT 1 FROM people p WHERE p.uid=a.uid) AND NOT EXISTS(SELECT 1 FROM applications x WHERE x.uid=a.uid AND coalesce(x.nick,'')<>'' AND coalesce(x.gid,'')<>'') AND EXISTS(SELECT 1 FROM roster_observed r WHERE r.chat=? AND r.uid=a.uid)",(bot.id,group())):
+        uid=p['uid']
+        if control_reminder(bot,uid,week,'profile','⚠ Заполни игровой ник и статик в профиле. Открой /start и заверши регистрацию.'):
+            await refresh_notice(bot,uid)
+
 async def maintenance(bot):
     while True:
         try:
@@ -1291,9 +1481,7 @@ async def maintenance(bot):
             for r in allrows('SELECT DISTINCT uid FROM release_push WHERE bot=?',(bot.id,)):
                 await refresh_notice(bot,r['uid']); await asyncio.sleep(.08)
             expire_warns()
-            for p in allrows("SELECT * FROM people WHERE nick='' AND NOT EXISTS(SELECT 1 FROM nick_notices n WHERE n.bot=? AND n.uid=people.uid)",(bot.id,)):
-                if await safe(bot,p['uid'],'⚠ Необходимо обновить профиль! Укажи игровой ник на русском. Статик уже сохранён.',rows=[[('Указать ник','nick')]]): write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,p['uid']))
-                await asyncio.sleep(.08)
+            await control_maintenance(bot)
             for f in allrows("SELECT * FROM fines WHERE status='active' AND reminded=0 AND due<=CURRENT_TIMESTAMP"):
                 with db:
                     db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(f['uid'],f'Срок оплаты штрафа #{f["id"]} истёк. Сумма: {rub(f["amount"])}. Открой раздел «Варны и штрафы».')); db.execute('UPDATE fines SET reminded=1 WHERE id=?',(f['id'],))
@@ -1323,7 +1511,7 @@ async def main():
         backup=DB_PATH.with_name(DB_PATH.name+'.before_v32')
         if DB_PATH.exists() and not backup.exists():
             with sqlite3.connect(backup) as dest: db.backup(dest)
-    migrate(); migrate_ux(); release_schema(); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
+    migrate(); migrate_ux(); release_schema(); control_schema(); roster_observed_init(); write("UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE read_at IS NULL AND body LIKE '📋 Напоминание: отчёт за текущую неделю ещё не сдан.%'"); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
     if not token: raise SystemExit('Токен не указан.')
     bot=Bot(token); dp=Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation()); dp.include_router(router)
     task=None
