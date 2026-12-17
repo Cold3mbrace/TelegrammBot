@@ -45,6 +45,7 @@ def back(d='home'): return [('◀ Назад',d)]
 def details(e): return re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}','[TOKEN]',str(e))
 def menu_rows(u):
     rows=[[('👤 Личный кабинет','profile')],[('📈 Достижения и повышения','achievements')],[('⚖ Варны и штрафы','fines'),('💰 Оплата труда','salary')],[('🏖 Отгулы','leave'),('💡 Предложения','idea')],[('📚 Информация о семье','info')]]
+    rows.insert(1,[('👥 Моя семья','family:0')])
     rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
     if admin(u): rows.append([('⚙ Админ-панель','admin')])
     return rows
@@ -64,15 +65,13 @@ async def drop(bot,u,mid):
 notice_locks={}
 
 # Release announcements: bump BOT_VERSION and update RELEASE_CHANGES for each deployment.
-BOT_VERSION = '3.3.2'
+BOT_VERSION = '3.4'
 RELEASE_ID = 'version:' + BOT_VERSION
 RELEASE_CHANGES = (
-    '🔔 При каждом новом обновлении бот теперь автоматически сообщает о новой версии.\n\n'
-    '🔍 Сверка состава показывает расхождения между игрой и Telegram. '
-    'Последний список статиков сохраняется, а из профиля можно вернуться к сверке.\n\n'
-    '🚪 Вышедшие из чата участники удаляются из активной базы после подтверждения. '
-    'Профили основателей защищены.\n\n'
-    '✅ Просмотренные уведомления исчезают из списка. Обычный перезапуск не создаёт повторную рассылку.'
+    '👥 В главном меню появился раздел «Моя семья».\n\n'
+    'В нём — действующие зарегистрированные участники, их игровые ники, статики и ссылки на Telegram. '
+    'Нажми на ник, чтобы открыть профиль.\n\n'
+    'Список доступен только участникам семейного чата.'
 )
 RELEASE_BODY = f'🦅 SOKOLENOK | ОБНОВЛЕНИЕ {BOT_VERSION}\n\n✅ Бот успешно обновлён!\n\n{RELEASE_CHANGES}'
 
@@ -250,6 +249,57 @@ async def ensure_joined(bot,u):
             if is_member(await bot.get_chat_member(gid,u)): return None
         except TelegramAPIError as e: last=details(e)[:500]
     return f'Приём запрошен, но членство в чате {gid} не подтверждено: {last}\nПовтори проверку через эту заявку.'
+FAMILY_PAGE_SIZE = 8
+
+async def family_view(bot,u,page=0):
+    chat=group()
+    if not chat or not person(u):
+        return await screen(bot,u,'Раздел доступен зарегистрированным участникам семьи.',[back()])
+    try:
+        viewer=await bot.get_chat_member(chat,u)
+        if not is_member(viewer):
+            return await screen(bot,u,'Раздел доступен только участникам семейного чата.',[back()])
+    except TelegramAPIError:
+        return await screen(bot,u,'Не удалось проверить доступ. Попробуй чуть позже.',[back()])
+    total=one('SELECT count(*) n FROM people')['n']
+    last=max(0,(total-1)//FAMILY_PAGE_SIZE)
+    page=max(0,min(page,last))
+    rs=allrows('SELECT * FROM people ORDER BY rank DESC,nick COLLATE NOCASE,gid,uid LIMIT ? OFFSET ?',
+               (FAMILY_PAGE_SIZE,page*FAMILY_PAGE_SIZE))
+    lines=[]; unchecked=0; absent=0
+    for p in rs:
+        uid=int(p['uid'])
+        try:
+            member=await bot.get_chat_member(chat,uid)
+        except TelegramAPIError:
+            unchecked+=1
+            continue
+        if not is_member(member) or member.user.is_bot or not person(uid):
+            absent+=1
+            continue
+        username=getattr(member.user,'username',None)
+        url=('https://t.me/'+username+'?profile' if username and re.fullmatch(r'[A-Za-z0-9_]+',username)
+             else f'tg://user?id={uid}')
+        nick=str(p['nick'] or member.user.full_name or 'Ник не указан')[:80]
+        gid=str(p['gid'] or '—')[:24]
+        lines.append(f'• <a href="{escape(url,quote=True)}">{escape(nick)}</a> · #{escape(gid)}')
+    # Recheck the viewer if they left while the list was being fetched.
+    try:
+        allowed=bool(person(u)) and is_member(await bot.get_chat_member(chat,u))
+    except TelegramAPIError:
+        allowed=False
+    if not allowed:
+        return await screen(bot,u,'Не удалось подтвердить участие в семейном чате.',[back()])
+    text='<b>'+escape(banner('МОЯ СЕМЬЯ'))+'</b>\n'+f'Профилей в базе: {total} · Страница {page+1}/{last+1}\n\n'
+    text+='\n'.join(lines) if lines else 'На этой странице нет подтверждённых участников.'
+    if absent or unchecked:
+        text+=f'\n\nНе отображено: {absent+unchecked} (не в чате или не удалось проверить).'
+    text+='\n\nНажми на ник, чтобы открыть Telegram.'
+    nav=[]
+    if page: nav.append(('◀',f'family:{page-1}'))
+    if page<last: nav.append(('▶',f'family:{page+1}'))
+    await screen(bot,u,text,[nav,[('🔄 Обновить',f'family:{page}')],back()],html_mode=True)
+
 async def home(bot,u,state):
     await state.clear(); p=person(u)
     if not p:
@@ -556,6 +606,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='profile':
         expire_warns()
         return await screen(bot,u,profile_text(p),[[('📈 Достижения и повышения','achievements')],[('💸 Мои выплаты','mypays'),('⚖ Варны и штрафы','fines')],[('🏖 Мои отгулы','leave'),('✏ Изменить ник','nick')],[('📂 Все мои заявки','history')],back()],html_mode=True)
+    if parts[0]=='family': return await family_view(bot,u,int(parts[1]) if len(parts)>1 and parts[1].isdigit() else 0)
     if d=='info': return await screen(bot,u,banner('ИНФОРМАЦИЯ О СЕМЬЕ')+'\nУстав, обязанности и действующие регламенты.',[[(title,'section:'+key)] for key,(title,_) in SECTIONS.items()]+[back()])
     if parts[0]=='section':
         k=parts[1]; title,chs=SECTIONS[k]; rows=[[(t,'chapter:'+key)] for key,(t,_) in chs.items()]
