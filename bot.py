@@ -63,26 +63,34 @@ async def drop(bot,u,mid):
         except TelegramAPIError: pass
 notice_locks={}
 
-# SOKOLENOK_NOTICES_V33
-RELEASE_ID = 'roster-v33-2026-12-17'
-RELEASE_BODY = (
-    '🦅 SOKOLENOK | ОБНОВЛЕНИЕ 3.3\n\n'
-    '🔍 Улучшена сверка состава: руководство теперь видит, кто есть в игре, '
-    'но не подтверждён в Telegram, и кто есть в Telegram, но отсутствует в игре.\n\n'
-    '🚪 При подтверждённом выходе из семейного чата активный профиль автоматически '
-    'удаляется из базы. Профили основателей защищены. При возвращении обычному участнику потребуется повторная регистрация.\n\n'
-    '🔔 Просмотренные уведомления исчезают из списка, а когда новых нет, '
-    'служебная карточка в личке удаляется.\n\n'
-    'История операций сохраняется. По результатам сверки из чата автоматически никого не исключаем.'
+# Release announcements: bump BOT_VERSION and update RELEASE_CHANGES for each deployment.
+BOT_VERSION = '3.3.2'
+RELEASE_ID = 'version:' + BOT_VERSION
+RELEASE_CHANGES = (
+    '🔔 При каждом новом обновлении бот теперь автоматически сообщает о новой версии.\n\n'
+    '🔍 Сверка состава показывает расхождения между игрой и Telegram. '
+    'Последний список статиков сохраняется, а из профиля можно вернуться к сверке.\n\n'
+    '🚪 Вышедшие из чата участники удаляются из активной базы после подтверждения. '
+    'Профили основателей защищены.\n\n'
+    '✅ Просмотренные уведомления исчезают из списка. Обычный перезапуск не создаёт повторную рассылку.'
 )
+RELEASE_BODY = f'🦅 SOKOLENOK | ОБНОВЛЕНИЕ {BOT_VERSION}\n\n✅ Бот успешно обновлён!\n\n{RELEASE_CHANGES}'
 
-def enqueue_release_once(bot_id):
-    # The marker and the messages commit in the same transaction. No duplicates on restart.
+def release_schema():
     with db:
         db.execute('CREATE TABLE IF NOT EXISTS release_notices(bot INTEGER, release TEXT, PRIMARY KEY(bot,release))')
+        db.execute('CREATE TABLE IF NOT EXISTS release_push(bot INTEGER, uid INTEGER, nid INTEGER, PRIMARY KEY(bot,uid,nid))')
+
+def enqueue_release_once(bot_id):
+    # The marker, inbox items and delivery queue are committed atomically.
+    release_schema()
+    with db:
         if not db.execute('INSERT OR IGNORE INTO release_notices(bot,release) VALUES(?,?)',(bot_id,RELEASE_ID)).rowcount:
             return False
-        db.execute('INSERT INTO inbox(uid,body) SELECT uid,? FROM people',(RELEASE_BODY,))
+        for p in db.execute('SELECT uid FROM people').fetchall():
+            uid=p['uid']
+            nid=db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(uid,RELEASE_BODY)).lastrowid
+            db.execute('INSERT INTO release_push(bot,uid,nid) VALUES(?,?,?)',(bot_id,uid,nid))
     return True
 
 async def clear_read_card(bot,u,mid):
@@ -104,15 +112,17 @@ async def clear_read_card(bot,u,mid):
 async def refresh_notice(bot,u):
     async with notice_locks.setdefault((bot.id,u),asyncio.Lock()):
         n=unread(u); old=one('SELECT mid FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
+        write('DELETE FROM release_push WHERE bot=? AND uid=? AND NOT EXISTS (SELECT 1 FROM inbox WHERE id=release_push.nid AND uid=release_push.uid AND read_at IS NULL)',(bot.id,u))
+        pending=one('SELECT i.id,i.body,i.photo FROM release_push r JOIN inbox i ON i.id=r.nid AND i.uid=r.uid WHERE r.bot=? AND r.uid=? AND i.read_at IS NULL ORDER BY i.id DESC LIMIT 1',(bot.id,u))
         if not n:
             if old:
                 if await clear_read_card(bot,u,old['mid']): write('DELETE FROM inbox_cards WHERE bot=? AND uid=?',(bot.id,u))
             return True
-        latest=one('SELECT body,photo FROM inbox WHERE uid=? AND read_at IS NULL ORDER BY id DESC LIMIT 1',(u,))
+        latest=pending or one('SELECT body,photo FROM inbox WHERE uid=? AND read_at IS NULL ORDER BY id DESC LIMIT 1',(u,))
         text=banner('УВЕДОМЛЕНИЯ')+f'\nНепрочитанных: {n}\n\n'+latest['body'][:650]+('\n📎 Есть вложение' if latest['photo'] else '')
         if len(latest['body'])>650: text+='…'
         rows=[[('📬 Открыть уведомления','inbox:0')]]
-        if old:
+        if old and not pending:
             try:
                 await bot.edit_message_text(text,chat_id=u,message_id=old['mid'],reply_markup=kb(*rows)); return True
             except TelegramBadRequest as e:
@@ -121,8 +131,10 @@ async def refresh_notice(bot,u):
             except TelegramAPIError: return False
         m=await safe(bot,u,text,rows=rows)
         if m:
-            write('INSERT OR REPLACE INTO inbox_cards VALUES(?,?,?)',(bot.id,u,m.message_id))
-            if old: await drop(bot,u,old['mid'])
+            with db:
+                db.execute('INSERT OR REPLACE INTO inbox_cards VALUES(?,?,?)',(bot.id,u,m.message_id))
+                if pending: db.execute('DELETE FROM release_push WHERE bot=? AND uid=? AND nid<=?',(bot.id,u,pending['id']))
+            if old: await clear_read_card(bot,u,old['mid'])
         return bool(m)
 async def notify(bot,u,text,photo=None):
     add_notice(u,text,photo)
@@ -376,13 +388,17 @@ async def admin_home(bot,u):
     await refresh_admin_panels(bot)
 async def admin_person(bot,u,state,mode,target):
     p=person(target)
-    if not p: return await screen(bot,u,'Участник не найден.',[back('admin')])
+    if not p: return await screen(bot,u,'Участник не найден.',[back('a:roster' if mode=='roster' else 'admin')])
     if mode=='fine': return await screen(bot,u,'Нарушение: '+name(p),[[(t,f'a:off:{target}:{i}')] for i,(t,_,_) in enumerate(OFFENSES)]+[back('admin')])
     if mode=='payout': return await form(bot,u,state,'a:payout',f'{name(p)}\nВведи сумму начисления в рублях.',target=target,return_to=f'a:person:view:{target}')
     if mode=='role':
         if u!=owner(): return
         return await screen(bot,u,name(p)+'\n'+('Есть доступ' if admin(target) else 'Нет доступа'),[[('Выдать',f'a:grant:{target}'),('Отозвать',f'a:revoke:{target}')],back('a:roles')])
-    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:finelist:{target}:0'),('Обновить статик',f'a:tag:{target}')],[('Отгулы',f'a:personleaves:{target}')],[('Исключить',f'a:kickask:{target}')],back('a:list:view:0')]
+    rows=[[('Уровень',f'a:level:{target}'),('Должности',f'a:pos:{target}')],[('Штраф / варн',f'a:person:fine:{target}'),('Начислить выплату',f'a:person:payout:{target}')],[('Выговоры',f'a:warns:{target}'),('Выплаты',f'a:pays:{target}')],[('Штрафы',f'a:finelist:{target}:0'),('Обновить статик',f'a:tag:{target}')],[('Отгулы',f'a:personleaves:{target}')],[('Исключить',f'a:kickask:{target}')],back('a:roster' if mode=='roster' else 'a:list:view:0')]
+    if mode=='roster':
+        rows[-2]=[('Исключить',f'a:kickask:{target}:roster')]
+    elif mode=='view' and roster_snapshot(bot,u):
+        rows.insert(-1,[('🔍 К сверке состава','a:roster')])
     await screen(bot,u,profile_text(p)+f'\nTelegram ID: {target}',rows,html_mode=True)
 async def case_view(bot,u,cid):
     r=one('SELECT * FROM cases WHERE id=?',(cid,))
@@ -834,20 +850,32 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
             if err: errs.append(name(p2)+': '+err)
             await asyncio.sleep(.05)
         return await screen(bot,u,f'Обновлено: {n}\n'+'\n'.join(errs),[back('admin')])
-    if a=='roster': return await form(bot,u,state,'a:roster','Вставь полный список игровых статиков через пробел.')
-    if a=='kickask': return await screen(bot,u,'Исключить участника из семьи и чата?',[[('Да, исключить',f'a:kick:{parts[2]}')],back('admin')])
+    if a=='roster': return await roster_saved(bot,u,state)
+    if a=='rosternew': return await form(bot,u,state,'a:roster','Вставь новый полный список игровых статиков из планшета.',return_to='a:roster')
+    if a=='rosterrefresh':
+        saved=roster_snapshot(bot,u)
+        if saved: return await roster(bot,u,saved['ids'])
+        return await roster_saved(bot,u,state)
+    if a=='kickask':
+        from_roster=parts[3:]==['roster']
+        suffix=':roster' if from_roster else ''
+        return await screen(bot,u,'Исключить участника из семьи и чата?',[[('Да, исключить',f'a:kick:{parts[2]}'+suffix)],back(f'a:person:roster:{parts[2]}' if from_roster else 'admin')])
     if a=='kick':
-        target=int(parts[2]);
-        if not person(target): return await screen(bot,u,'Участник уже исключён или не зарегистрирован.',[back('admin')])
-        if admin(target): return await screen(bot,u,'Сначала отзови админ-доступ; основатели защищены.',[back('admin')])
+        target=int(parts[2]); dest='a:roster' if parts[3:]==['roster'] else 'admin'
+        if not person(target): return await screen(bot,u,'Участник уже исключён или не зарегистрирован.',[back(dest)])
+        if admin(target): return await screen(bot,u,'Сначала отзови админ-доступ; основатели защищены.',[back(dest)])
         if group():
             m=await bot.get_chat_member(group(),target)
-            if m.status in ('creator','administrator'): return await screen(bot,u,'Сначала сними права в Telegram.',[back('admin')])
+            if m.status in ('creator','administrator'): return await screen(bot,u,'Сначала сними права в Telegram.',[back(dest)])
             if m.status in ('member','restricted'): await bot.ban_chat_member(group(),target); await bot.unban_chat_member(group(),target,only_if_banned=True)
         with db:
             db.execute("UPDATE cases SET status='cancelled' WHERE uid=? AND status='pending'",(target,)); db.execute('DELETE FROM positions WHERE uid=?',(target,))
             db.execute("UPDATE leave_periods SET ended_at=CURRENT_TIMESTAMP,ended_by=? WHERE ended_at IS NULL AND (end_date IS NULL OR end_date>=?) AND cid IN (SELECT id FROM cases WHERE uid=? AND kind='leave' AND status='approved')",(u,today().isoformat(),target))
-        remove(target); audit(u,f'Исключён {target}'); return await screen(bot,u,'Участник исключён.',[back('admin')])
+        remove(target); audit(u,f'Исключён {target}');
+        if dest=='a:roster':
+            saved=roster_snapshot(bot,u)
+            if saved: return await roster(bot,u,saved['ids'])
+        return await screen(bot,u,'Участник исключён.',[back(dest)])
     if a=='offconfirm':
         if await state.get_state()!='a:offconfirm': return await screen(bot,u,'Подтверждение устарело.',[back('admin')])
         x=await state.get_data(); target=x['target']; amount=x['amount']; w=x['w']; reason=x['reason']
@@ -877,7 +905,7 @@ async def legacy(m:Message,state:FSMContext,bot:Bot):
     if cmd=='/admin': await admin_home(bot,u)
     elif cmd=='/roster':
         if len(m.text.split())>1: await roster(bot,u,' '.join(m.text.split()[1:]))
-        else: await form(bot,u,state,'a:roster','Вставь полный список статиков.')
+        else: await roster_saved(bot,u,state)
     elif group():
         n=0
         for a in await bot.get_chat_administrators(group()):
@@ -968,14 +996,32 @@ async def roster_cleanup(bot):
     if changed: await refresh_admin_panels(bot)
 
 
+# SOKOLENOK_ROSTER_NAV_331
+# Cache each administrator's last full tablet list and report independently.
+def roster_snapshot(bot,u):
+    write('CREATE TABLE IF NOT EXISTS roster_sessions(bot INTEGER, chat INTEGER, uid INTEGER, ids TEXT NOT NULL, report TEXT NOT NULL, buttons TEXT NOT NULL, PRIMARY KEY(bot,chat,uid))')
+    return one('SELECT * FROM roster_sessions WHERE bot=? AND chat=? AND uid=?',(bot.id,group(),u))
+
+def roster_save(bot,u,ids,report,rows):
+    roster_snapshot(bot,u)
+    write('INSERT OR REPLACE INTO roster_sessions VALUES(?,?,?,?,?,?)',(bot.id,group(),u,ids,report,json.dumps(rows,ensure_ascii=False)))
+
+async def roster_saved(bot,u,state):
+    if not admin(u): return
+    r=roster_snapshot(bot,u)
+    if not r:
+        return await form(bot,u,state,'a:roster','Вставь полный список игровых статиков из планшета через пробел или с новой строки.')
+    rows=json.loads(r['buttons'])
+    return await screen(bot,u,r['report'],rows)
+
 async def roster(bot,u,text):
     if not admin(u): return
     ids=text.split()
     if not ids or not all(re.fullmatch(r'#?[0-9]{1,14}',x) for x in ids):
-        return await screen(bot,u,'Вставь полный список статиков из планшета через пробел или с новой строки.',[back('admin')])
+        return await screen(bot,u,'Вставь полный список статиков из планшета через пробел или с новой строки.',[[('Ввести список','a:rosternew')],back('a:roster')])
     chat=group()
     if not await roster_group_ready(bot,chat):
-        return await screen(bot,u,'Для точной сверки бот должен быть администратором семейной группы.',[back('admin')])
+        return await screen(bot,u,'Для точной сверки бот должен быть администратором семейной группы.',[back('a:roster')])
     cur={x.lstrip('#') for x in ids}
     roster_observed_init()
     rs=allrows('SELECT * FROM people')
@@ -1043,7 +1089,11 @@ async def roster(bot,u,text):
             lines.append(line); used+=len(line)+1
         report+=f'\n\n{title}: {len(items)}\n'+('\n'.join(lines) if lines else '— Нет' if not items else '—')
         if len(lines)<len(items): report+=f'\n… ещё {len(items)-len(lines)}'
-    await screen(bot,u,report+footer,[[(name(p),f'a:kickask:{p["uid"]}')] for p in extra if not admin(p['uid'])][:35]+[back('admin')])
+    rows=[[(name(p),f'a:person:roster:{p["uid"]}')] for p in extra][:35]
+    rows += [[('🔄 Обновить сверку','a:rosterrefresh'),('📝 Новый список','a:rosternew')],back('admin')]
+    report=report+footer+'\n\nСверка (UTC): '+now()
+    roster_save(bot,u,' '.join(sorted(cur,key=lambda g:(int(g),g))),report,rows)
+    await screen(bot,u,report,rows)
 
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('del','kick'))
 async def legacy_group(m:Message,bot:Bot):
@@ -1187,6 +1237,8 @@ async def maintenance(bot):
         try:
             await roster_cleanup(bot)
             enqueue_release_once(bot.id)
+            for r in allrows('SELECT DISTINCT uid FROM release_push WHERE bot=?',(bot.id,)):
+                await refresh_notice(bot,r['uid']); await asyncio.sleep(.08)
             expire_warns()
             for p in allrows("SELECT * FROM people WHERE nick='' AND NOT EXISTS(SELECT 1 FROM nick_notices n WHERE n.bot=? AND n.uid=people.uid)",(bot.id,)):
                 if await safe(bot,p['uid'],'⚠ Необходимо обновить профиль! Укажи игровой ник на русском. Статик уже сохранён.',rows=[[('Указать ник','nick')]]): write('INSERT OR IGNORE INTO nick_notices VALUES(?,?)',(bot.id,p['uid']))
@@ -1220,12 +1272,12 @@ async def main():
         backup=DB_PATH.with_name(DB_PATH.name+'.before_v32')
         if DB_PATH.exists() and not backup.exists():
             with sqlite3.connect(backup) as dest: db.backup(dest)
-    migrate(); migrate_ux(); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
+    migrate(); migrate_ux(); release_schema(); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
     if not token: raise SystemExit('Токен не указан.')
     bot=Bot(token); dp=Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation()); dp.include_router(router)
     task=None
     try:
-        me=await bot.get_me(); log.info('SOKOLENOK 3.3 · Запущен @%s · группа %s',me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
+        me=await bot.get_me(); log.info('SOKOLENOK %s · Запущен @%s · группа %s',BOT_VERSION,me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
         await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
         if task:
