@@ -76,13 +76,12 @@ async def drop(bot,u,mid):
 notice_locks={}
 
 # Release announcements: bump BOT_VERSION and update RELEASE_CHANGES for each deployment.
-BOT_VERSION = '4.1'
+BOT_VERSION = '4.3'
 RELEASE_ID = 'version:' + BOT_VERSION
 RELEASE_CHANGES = (
-    '💰 «Гоп-стоп» добавлен в контракты: учитывается при повышении и в активности, без выплаты из казны.\n'
-    '📋 В разделе «Мои контракты» отображаются и контракты, которые сдал другой участник.\n'
-    '🆘 Красная кнопка помощи вызывает семью в общем чате.\n'
-    '📣 /all в семейном чате — отметить участников. Можно добавить текст после команды.'
+    '📈 Заявку на повышение теперь можно отправить без скриншотов, независимо от количества контрактов.\n'
+    '✅ Подтверждённые контракты по-прежнему видны руководству. Решение принимается вручную.\n'
+    '📷 Для отчётов по контрактам подтверждение всё ещё обязательно.'
 )
 RELEASE_BODY = f'🦅 SOKOLENOK | ОБНОВЛЕНИЕ {BOT_VERSION}\n\n✅ Бот успешно обновлён!\n\n{RELEASE_CHANGES}'
 
@@ -171,6 +170,10 @@ async def notice_view(bot,u,nid,page):
     if not r: return await inbox_view(bot,u,page)
     await refresh_notice(bot,u)
     rows=[back(f'inbox:{page}')]
+    if admin(u):
+        promotion_notice_schema()
+        related=one('SELECT cid FROM promotion_notices WHERE bot=? AND uid=? AND nid=?',(bot.id,u,nid))
+        if related: rows.insert(0,[('📋 Открыть заявку',f'a:case:{related["cid"]}')])
     if r['photo']: rows.insert(0,[('📎 Фото',f'iphoto:{nid}:{page}')])
     await screen(bot,u,r['body'],rows)
 menu_locks={}
@@ -348,7 +351,46 @@ async def refresh_admin_panels(bot):
                     admin_panels.discard(key); log.info('Счётчик заявок: %s',details(e))
             except TelegramAPIError as e:
                 log.info('Счётчик заявок: %s',details(e))
+def promotion_notice_schema():
+    write('CREATE TABLE IF NOT EXISTS promotion_notices(bot INTEGER, uid INTEGER, cid INTEGER, nid INTEGER NOT NULL, PRIMARY KEY(bot,uid,cid))')
+
+def enqueue_promotion_notices(bot_id,cid=None):
+    promotion_notice_schema()
+    query="SELECT * FROM cases WHERE kind='promotion' AND status='pending'"
+    args=()
+    if cid is not None: query+=' AND id=?'; args=(cid,)
+    recipients=admins()
+    changed=set()
+    with db:
+        for r in db.execute(query,args).fetchall():
+            for uid in recipients-{r['uid']}:
+                if db.execute('SELECT 1 FROM promotion_notices WHERE bot=? AND uid=? AND cid=?',(bot_id,uid,r['id'])).fetchone(): continue
+                body=f'📈 Новая заявка на повышение №{r["id"]}\n{name(person(r["uid"]))}\nУровень: {r["rank"]} → {r["rank"]+1 if r["rank"] is not None else "?"}'
+                nid=db.execute('INSERT INTO inbox(uid,body) VALUES(?,?)',(uid,body)).lastrowid
+                db.execute('INSERT INTO promotion_notices VALUES(?,?,?,?)',(bot_id,uid,r['id'],nid))
+                changed.add(uid)
+    return changed
+
+async def close_promotion_notices(bot,cid=None):
+    promotion_notice_schema()
+    sql='''SELECT pn.uid,pn.nid FROM promotion_notices pn JOIN inbox i ON i.id=pn.nid AND i.uid=pn.uid
+      LEFT JOIN cases c ON c.id=pn.cid
+      WHERE pn.bot=? AND i.read_at IS NULL AND (c.id IS NULL OR c.status<>'pending')'''
+    args=(bot.id,)
+    if cid is not None: sql+=' AND pn.cid=?'; args+=(cid,)
+    rs=allrows(sql,args)
+    with db:
+        for r in rs: db.execute('UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE uid=? AND id=?',(r['uid'],r['nid']))
+    for uid in {r['uid'] for r in rs}:
+        try: await refresh_notice(bot,uid)
+        except Exception as e: log.warning('Уведомление о повышении: %s',details(e))
+
 async def notice_case(bot,cid):
+    r=one('SELECT kind FROM cases WHERE id=?',(cid,))
+    if r and r['kind']=='promotion':
+        for uid in enqueue_promotion_notices(bot.id,cid):
+            try: await refresh_notice(bot,uid)
+            except Exception as e: log.warning('Уведомление о повышении: %s',details(e))
     await refresh_admin_panels(bot)
 async def notice_join(bot,u):
     await refresh_admin_panels(bot)
@@ -492,8 +534,30 @@ async def my_contract_detail(bot,u,cid,page):
     if not r: return await my_contracts(bot,u,page)
     await screen(bot,u,banner('КОНТРАКТ №'+str(cid))+'\n'+STAT.get(r['status'],r['status'])+' · '+r['created']+' UTC\n\n'+r['body']+('\n\nРешение: '+r['decision'] if r['decision'] else ''),[back(f'mycontracts:{page}')])
 
-async def proof_screen(bot,u,state):
-    x=await state.get_data(); await screen(bot,u,f"{x['body']}\n\nПрикреплено фото: {len(x.get('photos',[]))}/10. Отправь фото в чат, затем нажми «Отправить».",[[('📨 Отправить','submit')],back(form_back('proof',x))])
+def proof_requirement(p,x):
+    # Promotion is reviewed manually; screenshots and contract counts never block submission.
+    if x['kind']=='promotion': return None
+    if x['kind'] in ('payment','reward','reward_unpaid','salary'): return 'Прикрепи хотя бы одно фото перед отправкой.'
+    return None
+
+async def proof_screen(bot,u,state,notice=''):
+    x=await state.get_data(); required=proof_requirement(person(u),x)
+    n=len(x.get('photos',[]))
+    if x['kind']=='promotion':
+        instruction='Скриншот не требуется. Нажми «Отправить» — решение примет руководство.'
+        if n: instruction+=f'\nПрикреплено фото: {n}/10.'
+        text=f"{x['body']}\n\n{instruction}"
+        if notice: text+='\n\n⚠ '+notice
+        return await screen(bot,u,text,[[('📨 Отправить заявку','submit')],back(form_back('proof',x))])
+    elif required:
+        instruction=('✅ Подтверждение приложено. Можно отправить.' if n else required)
+    else:
+        instruction='Фото необязательно.'
+    text=f"{x['body']}\n\n{instruction}\nПрикреплено фото: {n}/10."
+    if not n and required: text+='\nОтправь скриншот как фото, не файлом.'
+    if notice: text+='\n\n⚠ '+notice
+    await screen(bot,u,text,[[('📨 Отправить','submit')],back(form_back('proof',x))])
+
 async def begin_case(bot,u,state,kind,body,rank=None,ref=None,photos=None):
     await state.clear(); await state.set_state('proof'); await state.update_data(kind=kind,body=body,rank=rank,ref=ref,photos=photos or []); await proof_screen(bot,u,state)
 async def list_people(bot,u,mode,page=0):
@@ -575,6 +639,7 @@ async def decision(bot,u,cid,yes,reason=''):
         for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)):
             if split['uid']==r['uid']: continue
             await notify(bot,split['uid'],f'✅ «{GOP_STOP}» засчитан по заявке #{cid}. Учитывается для повышения. Без выплаты из казны.')
+    if r['kind']=='promotion': await close_promotion_notices(bot,cid)
     await refresh_admin_panels(bot)
     return msg
 @router.message(F.chat.type=='private',CommandStart())
@@ -678,6 +743,27 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         try: await c.answer('Сначала заверши действие или нажми «Назад» в меню.',show_alert=True)
         except TelegramAPIError: pass
         return
+    if d=='submit':
+        active=one('SELECT mid FROM menus WHERE bot=? AND uid=?',(bot.id,u))
+        if active and c.message.message_id!=active['mid']:
+            try: await c.answer('Это старый экран. Открой актуальное меню бота.',show_alert=True)
+            except TelegramAPIError: pass
+            return
+        if await state.get_state()!='proof' or not p:
+            try: await c.answer('Черновик устарел. Открой заявку заново.',show_alert=True)
+            except TelegramAPIError: pass
+            if p:
+                pending=one("SELECT id FROM cases WHERE uid=? AND kind='promotion' AND status='pending'",(u,))
+                if pending:
+                    await state.clear()
+                    return await screen(bot,u,f'✅ Заявка №{pending["id"]} на повышение уже отправлена и ожидает решения.',[[('📂 Мои заявки','history')],back('achievements')])
+            return await home(bot,u,state)
+        draft=await state.get_data()
+        required=proof_requirement(p,draft)
+        if required and not draft.get('photos'):
+            try: await c.answer('Не хватает подтверждений. Посмотри подсказку на экране.',show_alert=True)
+            except TelegramAPIError: pass
+            return await proof_screen(bot,u,state,notice='Пока заявку не отправил: '+required)
     try: await c.answer()
     except TelegramBadRequest: pass
     if parts[0] in ('inbox','inote','iphoto','ireadall'):
@@ -797,7 +883,9 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if parts[0]=='mycancelask': return await screen(bot,u,'Отозвать заявку?',[[('Да, отозвать',f'mycancel:{parts[1]}:{parts[2]}')],back(f'mycase:{parts[1]}:{parts[2]}')])
     if parts[0]=='mycancel':
         cid,page=map(int,parts[1:]); r=cancel_case(u,cid)
-        if r: await refresh_admin_panels(bot)
+        if r:
+            if r['kind']=='promotion': await close_promotion_notices(bot,cid)
+            await refresh_admin_panels(bot)
         return await screen(bot,u,'Заявка отозвана.' if r else 'Заявка уже обработана.',[back(f'history:{page}')])
     if d=='fines' or parts[0]=='fines':
         page=int(parts[1]) if len(parts)>1 else 0
@@ -834,14 +922,23 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         x=await state.get_data(); k=x['kind']; photos=x['photos']; rnk=x.get('rank'); ref=x.get('ref')
         if k in CONTRACT_KINDS and (not x.get('targets') or any(not person(t['uid']) for t in x['targets'])):
             await state.clear(); return await screen(bot,u,'Состав контракта изменился. Выбери участников заново.',[[('Сдать контракт','reward')],back('salary')])
-        if k in ('payment','reward','reward_unpaid','salary') or (k=='promotion' and rnk!=1):
-            if not photos: return await proof_screen(bot,u,state)
+        required=proof_requirement(p,x)
+        if required and not photos: return await proof_screen(bot,u,state,notice='Пока заявку не отправил: '+required)
         if k in ('appeal','delay') and not one("SELECT 1 FROM fines WHERE uid=? AND id=? AND status IN ('active','checking')",(u,ref)): return await screen(bot,u,'Штраф уже закрыт.',[back('fines')])
         if k=='appeal' and not one("SELECT 1 FROM fines WHERE id=? AND datetime(created,'+48 hours')>=CURRENT_TIMESTAMP",(ref,)): return await screen(bot,u,'Срок обжалования истёк.',[back('fines')])
         if k=='promotion':
             err=await eligible(bot,p)
-            if err or p['rank']!=rnk: return await screen(bot,u,err or 'Уровень изменился.',[back()])
-            if any(one('SELECT 1 FROM used_proof WHERE uid=? AND unique_id=?',(u,a['unique'])) for a in photos): return await screen(bot,u,'Один из скриншотов уже использован для повышения.',[back()])
+            if err or p['rank']!=rnk: return await screen(bot,u,err or 'Уровень изменился.',[back('achievements')])
+            pending=one("SELECT id FROM cases WHERE uid=? AND kind='promotion' AND status='pending'",(u,))
+            if pending:
+                await state.clear(); return await screen(bot,u,f'✅ Заявка №{pending["id"]} уже отправлена и ожидает решения.',[[('📂 Мои заявки','history')],back('achievements')])
+            if any(one('SELECT 1 FROM used_proof WHERE uid=? AND unique_id=?',(u,a['unique'])) for a in photos):
+                return await screen(bot,u,'Один из скриншотов уже использован для повышения. Подай заявку заново и используй другие подтверждения.',[back('achievements')])
+            confirmed=contract_count_since_rank(p)
+            if confirmed is not None:
+                # The count may have changed since the user opened the form.
+                x['body']=x['body'].split('\nКонтрактов подтверждено на момент подачи:')[0]+f'\nКонтрактов подтверждено на момент подачи: {confirmed} (включая «Гоп-стоп»).'
+            if not photos: x['body']+='\nСкриншоты не приложены. Условия проверяет руководство.'
         try:
             with db:
                 if k=='payment':
@@ -850,7 +947,13 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                 if k in CONTRACT_KINDS:
                     for target in x.get('targets',[]): db.execute('INSERT INTO reward_split VALUES(?,?,?)',(cid,target['uid'],target['amount']))
         except sqlite3.IntegrityError: return await screen(bot,u,'Такая заявка уже на проверке.',[back()])
-        await state.clear(); await screen(bot,u,f'✅ Заявка №{cid} отправлена руководству.',[[('📂 История заявок','history')],back(form_back('proof',x))]); await notice_case(bot,cid); return
+        await state.clear()
+        # Persist and dispatch the notification even if the user's menu update fails.
+        try:
+            await screen(bot,u,f'✅ Заявка №{cid} отправлена руководству.\nОжидай решения.',[[('📂 История заявок','history')],back(form_back('proof',x))])
+        finally:
+            await notice_case(bot,cid)
+        return
     if d=='admin': return await admin_home(bot,u)
     if parts[0]!='a': return await home(bot,u,state)
     a=parts[1]
@@ -1422,7 +1525,9 @@ async def input_msg(m:Message,state:FSMContext,bot:Bot):
         await state.clear(); await notice_join(bot,u); instructions,_=await fresh_join_instructions(bot,u); return await msg('Анкета сохранена и отправлена руководству.\n\n'+instructions,[[('🔄 Получить новую ссылку','joinlink')],back()])
     if step=='proof':
         if not p: return await home(bot,u,state)
-        if not m.photo: return await msg('Пришли фото или нажми «Отправить».',[[('Отправить','submit')],back(form_back('proof',x))])
+        if not m.photo:
+            await proof_screen(bot,u,state,notice='Если прикладываешь подтверждение, отправь скриншот как фото (не файлом).')
+            return await drop(bot,u,m.message_id)
         photos=x.get('photos',[]); ph=m.photo[-1]
         if len(photos)<10 and not any(a['unique']==ph.file_unique_id for a in photos): photos.append({'file':ph.file_id,'unique':ph.file_unique_id})
         await state.update_data(photos=photos); await proof_screen(bot,u,state); return await drop(bot,u,m.message_id)
@@ -1623,8 +1728,11 @@ async def control_maintenance(bot):
 async def maintenance(bot):
     while True:
         try:
-            await roster_cleanup(bot)
             enqueue_release_once(bot.id)
+            # Backfill unread notifications for previously submitted applications.
+            enqueue_promotion_notices(bot.id)
+            await close_promotion_notices(bot)
+            await roster_cleanup(bot)
             for r in allrows('SELECT DISTINCT uid FROM release_push WHERE bot=?',(bot.id,)):
                 await refresh_notice(bot,r['uid']); await asyncio.sleep(.08)
             expire_warns()
@@ -1658,7 +1766,7 @@ async def main():
         backup=DB_PATH.with_name(DB_PATH.name+'.before_v32')
         if DB_PATH.exists() and not backup.exists():
             with sqlite3.connect(backup) as dest: db.backup(dest)
-    migrate(); migrate_ux(); release_schema(); control_schema(); roster_observed_init(); write("UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE read_at IS NULL AND body LIKE '📋 Напоминание: отчёт за текущую неделю ещё не сдан.%'"); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
+    migrate(); migrate_ux(); release_schema(); control_schema(); roster_observed_init(); promotion_notice_schema(); write("UPDATE inbox SET read_at=CURRENT_TIMESTAMP WHERE read_at IS NULL AND body LIKE '📋 Напоминание: отчёт за текущую неделю ещё не сдан.%'"); token=BOT_TOKEN or getpass('Токен BotFather (ввод скрыт): ').strip()
     if not token: raise SystemExit('Токен не указан.')
     bot=Bot(token); dp=Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation()); dp.include_router(router)
     task=None
