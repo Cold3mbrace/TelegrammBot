@@ -1,4 +1,4 @@
-import asyncio, logging, re, secrets, sqlite3, json
+import asyncio, logging, re, secrets, sqlite3, json, time
 from html import escape
 from datetime import datetime, timezone, timedelta
 from getpass import getpass
@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
-from aiogram.types import Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
+from aiogram.types import Message, CallbackQuery, ChatJoinRequest, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from config import *
 from storage import *
@@ -14,7 +14,15 @@ from content import *
 from ux import *
 
 router=Router(); log=logging.getLogger('sokolenok'); lock=asyncio.Lock()
-KINDS={'promotion':'Повышение','payment':'Оплата штрафа','appeal':'Жалоба','delay':'Отсрочка','leave':'Отгул','idea':'Предложение','reward':'Вознаграждение','salary':'Отчёт за неделю','referral':'Приглашение'}
+KINDS={'promotion':'Повышение','payment':'Оплата штрафа','appeal':'Жалоба','delay':'Отсрочка','leave':'Отгул','idea':'Предложение','reward':'Вознаграждение','reward_unpaid':'Гоп-стоп (без выплаты)','salary':'Отчёт за неделю','referral':'Приглашение'}
+# Append only: existing callback indices for paid contracts stay unchanged.
+GOP_STOP = 'Гоп-стоп'
+CONTRACTS = [item for item in CONTRACTS if item[0].casefold() != GOP_STOP.casefold()] + [(GOP_STOP, 0)]
+CONTRACT_KINDS = ('reward', 'reward_unpaid')
+def contract_label(title, amount):
+    return f'{title} · '+('без выплаты' if title == GOP_STOP else rub(amount))
+GOP_STOP_RULE = ('«Гоп-стоп» — общий семейный контракт: учитывается в активности и для повышения. '
+                 'Отдельной выплаты из казны нет: игроки получают деньги в ходе контракта.')
 STAT={'pending':'на проверке','approved':'одобрено','rejected':'отклонено','cancelled':'отменено','active':'не оплачен','checking':'оплата на проверке','paid':'оплачен','accrued':'начислено'}
 def owner(): return OWNER_ID or int(setting('owner','0'))
 def partner(): return PARTNER_ID or int(setting('partner','0'))
@@ -24,7 +32,11 @@ def admin(u): return founder(u) or bool(one('SELECT 1 FROM admins WHERE uid=?',(
 def admins(): return ({owner(),partner()}|{r['uid'] for r in allrows('SELECT uid FROM admins')})-{0}
 def rub(n): return f'{n:,}'.replace(',',' ')+' ₽'
 def name(p): return f"{p['nick'] or 'Ник не указан'} · #{p['gid']}" if p else 'Неизвестный участник'
-def kb(*rows): return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(t)[:100],callback_data=d) for t,d in row] for row in rows if row])
+def kb(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=str(t)[:100],callback_data=d,**({'style':'danger'} if d=='sos' else {}))
+         for t,d in row] for row in rows if row])
+
 LINE='━━━━━━━━━━━━━━━━━━'
 MOTTO='Свобода в личных делах. Ответственность в общих. Решает семья.'
 def banner(title): return '🦅 SOKOLENOK | '+title+'\n'+LINE
@@ -44,7 +56,7 @@ def assigned_positions(uid):
 def back(d='home'): return [('◀ Назад',d)]
 def details(e): return re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}','[TOKEN]',str(e))
 def menu_rows(u):
-    rows=[[('💰 Контракты и вознаграждения','salary')],[('⚖ Штрафы и варны','fines'),('👤 Мой профиль','profile')],[('👥 Моя семья','family:0')]]
+    rows=[[('💰 Контракты и вознаграждения','salary')],[('⚖ Штрафы и варны','fines'),('👤 Мой профиль','profile')],[('👥 Моя семья','family:0')],[('🆘 Нужна помощь','sos')]]
     if unread(u): rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
     if admin(u): rows.append([('⚙ Управление семьёй','admin')])
     return rows
@@ -64,13 +76,13 @@ async def drop(bot,u,mid):
 notice_locks={}
 
 # Release announcements: bump BOT_VERSION and update RELEASE_CHANGES for each deployment.
-BOT_VERSION = '4.0'
+BOT_VERSION = '4.1'
 RELEASE_ID = 'version:' + BOT_VERSION
 RELEASE_CHANGES = (
-    '💰 Контракты на первом экране. Свой статик подставляется автоматически.\n'
-    '👥 Участников контракта можно выбрать из списка семьи.\n'
-    '⚙ Компактное меню руководства и контроль участия в контрактах.\n'
-    '📋 Еженедельные отчёты отменены: отчёт отправляется после контракта.'
+    '💰 «Гоп-стоп» добавлен в контракты: учитывается при повышении и в активности, без выплаты из казны.\n'
+    '📋 В разделе «Мои контракты» отображаются и контракты, которые сдал другой участник.\n'
+    '🆘 Красная кнопка помощи вызывает семью в общем чате.\n'
+    '📣 /all в семейном чате — отметить участников. Можно добавить текст после команды.'
 )
 RELEASE_BODY = f'🦅 SOKOLENOK | ОБНОВЛЕНИЕ {BOT_VERSION}\n\n✅ Бот успешно обновлён!\n\n{RELEASE_CHANGES}'
 
@@ -200,13 +212,16 @@ def form_back(step,data):
     if step.startswith('a:'): return 'admin'
     if step.startswith('leave:') or step=='case:leave': return 'leave'
     if step=='contract': return 'reward'
-    if step=='proof': return {'payment':'fines','appeal':'fines','delay':'fines','salary':'salary','referral':'salary','leave':'leave','idea':'family:0','reward':'salary'}.get(data.get('kind'),'achievements')
+    if step=='proof': return {'payment':'fines','appeal':'fines','delay':'fines','salary':'salary','referral':'salary','leave':'leave','idea':'family:0','reward':'salary','reward_unpaid':'salary'}.get(data.get('kind'),'achievements')
     if step.startswith('case:'): return {'appeal':'fines','delay':'fines','salary':'salary','referral':'salary','idea':'family:0'}.get(step[5:],'home')
     return 'home'
 async def form(bot,u,state,step,text,**data):
     dest=form_back(step,data)
     await state.clear(); await state.set_state(step); await state.update_data(**{**data, "_return":dest, "_prompt":text})
-    await screen(bot,u,text,[back(dest)])
+    rows=[back(dest)]
+    if step in ('regnick','regstatic') and await in_group(bot,u):
+        rows.insert(0,[('🆘 Нужна помощь','sos')])
+    await screen(bot,u,text,rows)
 async def tag(bot,u,gid):
     if not group(): return 'Группа не настроена.'
     try:
@@ -307,6 +322,7 @@ async def home(bot,u,state):
         if (not r or not r['nick'] or not r['gid']) and not admin(u): return await form(bot,u,state,'regnick','Напиши игровой ник на русском, например Иван Иванов.')
         ready=bool(r and r['nick'] and r['gid'])
         rows=[[('🔗 Получить ссылку на вступление','joinlink')]] if ready else [[('📝 Зарегистрироваться','register')]]
+        if await in_group(bot,u): rows.append([('🆘 Нужна помощь','sos')])
         if unread(u): rows.append([(f'🔔 Уведомления ({unread(u)})','inbox:0')])
         if admin(u): rows.append([('⚙ Админ-панель','admin')])
         return await screen(bot,u,'🦅 SOKOLENOK\n'+('Анкета сохранена. Если ты ещё не в чате, получи ссылку и подай заявку на вступление. Затем дождись решения руководства.' if ready else 'Для доступа заполни профиль.'),rows)
@@ -431,7 +447,7 @@ async def contract_picker(bot,u,state,page=0,notice=''):
     rs=allrows('SELECT * FROM people WHERE uid<>? ORDER BY nick COLLATE NOCASE,gid',(u,))
     page=max(0,min(page,max(0,(len(rs)-1)//PAGE_SIZE)))
     t,amount=CONTRACTS[idx]
-    text=banner('УЧАСТНИКИ КОНТРАКТА')+f'\n{t} · {rub(amount)}\nТы уже добавлен. Выбрано: {len(selected)}\n'+('\n'+notice+'\n' if notice else '')+'\nВыбери коллег или отправь их статики текстом.'
+    text=banner('УЧАСТНИКИ КОНТРАКТА')+f'\n{contract_label(t,amount)}\nТы уже добавлен. Выбрано: {len(selected)}\n'+('\n'+notice+'\n' if notice else '')+'\nВыбери коллег или отправь их статики текстом.'
     rows=[[('👤 Выполнил один','cp:solo')],[('✅ Продолжить','cp:done')]]
     rows += [[(('✅ ' if r['uid'] in selected else '➕ ')+name(r),f'cp:toggle:{r["uid"]}:{page}')] for r in rs[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
     nav=[]
@@ -443,11 +459,38 @@ async def contract_finish(bot,u,state,selected):
     x=await state.get_data(); idx=x.get('contract'); selected=list(dict.fromkeys([u]+list(selected)))
     if not isinstance(idx,int) or not 0<=idx<len(CONTRACTS) or not person(u): return await home(bot,u,state)
     if len(selected)>30 or any(not person(uid) for uid in selected): return await contract_picker(bot,u,state,notice='Состав изменился. Проверь участников.')
-    t,amount=CONTRACTS[idx]; share,rem=divmod(amount,len(selected))
+    t,amount=CONTRACTS[idx]; unpaid=t==GOP_STOP
+    share,rem=divmod(0 if unpaid else amount,len(selected))
     targets=[{'uid':uid,'amount':share+int(j<rem)} for j,uid in enumerate(selected)]
-    body=f'{t} · {rub(amount)}\n'+'\n'.join(f'#{person(z["uid"])["gid"]}: {rub(z["amount"])}' for z in targets)
-    await begin_case(bot,u,state,'reward',body)
+    if unpaid:
+        body=contract_label(t,amount)+'\n'+GOP_STOP_RULE+'\n\nУчастники:\n'+'\n'.join('#'+str(person(uid)['gid']) for uid in selected)
+    else:
+        body=f'{t} · {rub(amount)}\n'+'\n'.join(f'#{person(z["uid"])["gid"]}: {rub(z["amount"])}' for z in targets)
+    await begin_case(bot,u,state,'reward_unpaid' if unpaid else 'reward',body)
     await state.update_data(targets=targets)
+
+def contract_count_since_rank(p):
+    if not p['rank_since']: return None
+    return one('''SELECT count(*) n FROM cases c WHERE c.kind IN ('reward','reward_unpaid')
+      AND c.status='approved' AND datetime(c.created)>=datetime(?)
+      AND (c.uid=? OR EXISTS(SELECT 1 FROM reward_split rs WHERE rs.cid=c.id AND rs.uid=?))''',
+      (p['rank_since'],p['uid'],p['uid']))['n']
+
+MY_CONTRACT_FILTER = "c.kind IN ('reward','reward_unpaid') AND (c.uid=? OR EXISTS(SELECT 1 FROM reward_split rs WHERE rs.cid=c.id AND rs.uid=?))"
+async def my_contracts(bot,u,page=0):
+    total=one('SELECT count(*) n FROM cases c WHERE '+MY_CONTRACT_FILTER,(u,u))['n']
+    page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
+    rs=allrows('SELECT c.* FROM cases c WHERE '+MY_CONTRACT_FILTER+' ORDER BY c.id DESC LIMIT ? OFFSET ?',(u,u,PAGE_SIZE,page*PAGE_SIZE))
+    rows=[[(f'#{r["id"]} · {r["body"].splitlines()[0][:55]} · {STAT.get(r["status"],r["status"])}',f'mycontract:{r["id"]}:{page}')] for r in rs]
+    nav=[]
+    if page: nav.append(('◀',f'mycontracts:{page-1}'))
+    if (page+1)*PAGE_SIZE<total: nav.append(('▶',f'mycontracts:{page+1}'))
+    await screen(bot,u,banner('МОИ КОНТРАКТЫ')+f'\nВсего: {total}'+('\nПока нет контрактов.' if not total else '')+'\nУчитываются и групповые контракты, сданные товарищами.',rows+[nav,back('salary')])
+
+async def my_contract_detail(bot,u,cid,page):
+    r=one('SELECT c.* FROM cases c WHERE c.id=? AND '+MY_CONTRACT_FILTER,(cid,u,u))
+    if not r: return await my_contracts(bot,u,page)
+    await screen(bot,u,banner('КОНТРАКТ №'+str(cid))+'\n'+STAT.get(r['status'],r['status'])+' · '+r['created']+' UTC\n\n'+r['body']+('\n\nРешение: '+r['decision'] if r['decision'] else ''),[back(f'mycontracts:{page}')])
 
 async def proof_screen(bot,u,state):
     x=await state.get_data(); await screen(bot,u,f"{x['body']}\n\nПрикреплено фото: {len(x.get('photos',[]))}/10. Отправь фото в чат, затем нажми «Отправить».",[[('📨 Отправить','submit')],back(form_back('proof',x))])
@@ -492,6 +535,9 @@ async def case_view(bot,u,cid):
     for i in range(len(photos)): rows.append([(f'📷 Подтверждение {i+1}',f'a:proof:{cid}:{i}')])
     if r['status']=='pending': rows.append([('✅ Одобрить',f'a:yes:{cid}'),('❌ Отклонить',f'a:no:{cid}')])
     extra=''
+    if r['kind']=='promotion' and person(r['uid']):
+        count=contract_count_since_rank(person(r['uid']))
+        if count is not None: extra=f'\nПодтверждённых контрактов на текущем уровне сейчас: {count}'
     if r['kind']=='leave':
         period=one('SELECT * FROM leave_periods WHERE cid=?',(cid,)); extra='\n📅 '+(period_label(period) if period else 'Уточнить даты')
         if not period or not period['start_date'] or not period['end_date']: rows.insert(0,[('✏ Указать даты',f'a:leavedates:{cid}')])
@@ -510,6 +556,10 @@ async def decision(bot,u,cid,yes,reason=''):
     if r['kind']=='appeal':
         f=one('SELECT * FROM fines WHERE id=?',(r['ref'],))
         if f and f['issuer']==u: return 'Жалобу рассматривает другой администратор.'
+    if yes and r['kind']=='reward_unpaid':
+        splits=allrows('SELECT * FROM reward_split WHERE cid=?',(cid,))
+        if not splits or any(not person(x['uid']) or x['amount']!=0 for x in splits):
+            return 'Состав контракта изменился. Отклони заявку и попроси отправить её заново.'
     res=decide_case(cid,u,yes,reason)
     if not res: return 'Не удалось обработать заявку: данные изменились или подтверждения уже использованы.'
     if yes and r['kind']=='promotion': msg=banner('НОВЫЙ УРОВЕНЬ')+f'\n🎉 Поздравляем, {person(r["uid"])["nick"] or "Соколенок"}!\nТвой вклад в развитие семьи не остался незамеченным. Руководство одобрило заявку.\n\n🎖 Уровень семьи: {r["rank"]} → {r["rank"]+1}\nИзменение в игре выполняет руководство.\n{LINE}\nТвой вклад определяет твой рост. 🦅'
@@ -517,9 +567,14 @@ async def decision(bot,u,cid,yes,reason=''):
     if r['kind']=='leave':
         period=one('SELECT * FROM leave_periods WHERE cid=?',(cid,))
         if period: msg+='\n📅 '+period_label(period)
+    if yes and r['kind']=='reward_unpaid': msg+='\nЗасчитано для повышения. Без выплаты из казны.'
     await notify(bot,r['uid'],msg+('\nПричина: '+reason if reason else ''))
     if yes and r['kind']=='reward':
         for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)): await notify(bot,split['uid'],f'Начислено {rub(split["amount"])} по заявке #{cid}.')
+    if yes and r['kind']=='reward_unpaid':
+        for split in allrows('SELECT * FROM reward_split WHERE cid=?',(cid,)):
+            if split['uid']==r['uid']: continue
+            await notify(bot,split['uid'],f'✅ «{GOP_STOP}» засчитан по заявке #{cid}. Учитывается для повышения. Без выплаты из казны.')
     await refresh_admin_panels(bot)
     return msg
 @router.message(F.chat.type=='private',CommandStart())
@@ -613,6 +668,11 @@ async def member_changed(event:ChatMemberUpdated,bot:Bot):
 async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     u=c.from_user.id; d=c.data or ''; p=person(u); parts=d.split(':')
     record_activity(bot,u)
+    if d=='sos':
+        result=await call_family(bot,u,emergency=True)
+        try: await c.answer(result,show_alert=True)
+        except TelegramAPIError: pass
+        return
     if parts[0] in ('inbox','inote','iphoto','ireadall') and await state.get_state():
         # Do not silently discard a draft when a notification arrives.
         try: await c.answer('Сначала заверши действие или нажми «Назад» в меню.',show_alert=True)
@@ -651,19 +711,23 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
         return await screen(bot,u,banner(title)+'\nВыбери главу. Все правила семьи — в одном месте.',rows+[back('info')])
     if parts[0]=='chapter':
         k=parts[1]; g,t,b=CHAPTERS[k]; r=one('SELECT * FROM info WHERE key=?',(k,)); title='🦅 SOKOLENOK | '+t; body=r['body'] if r else b; photo=r['photo'] if r else None
+        if k in ('s3','r5') and GOP_STOP not in body: body+='\n\n'+GOP_STOP_RULE
         return await screen(bot,u,chapter_html(title,body,formatted=not bool(r)),([[( '📷 Фото / пример', 'chapterphoto:'+k)]] if photo else [])+[back('section:'+g)],html_mode=True)
     if parts[0]=='chapterphoto':
         k=parts[1]; g,t,b=CHAPTERS[k]; r=one('SELECT * FROM info WHERE key=?',(k,))
         return await screen(bot,u,t,[back('chapter:'+k)],r['photo'] if r else None)
     if d=='ack':
         write('UPDATE people SET charter_ack=? WHERE uid=?',(now(),u)); return await screen(bot,u,'✅ Ознакомление с уставом записано.',[[('Подать на повышение','promo')],back('section:charter')])
-    if d=='achievements': return await screen(bot,u,banner('ДОСТИЖЕНИЯ И ПОВЫШЕНИЯ')+'\n🎖 Уровень семьи: '+str(p['rank'])+' из 11\n\nТвой вклад определяет твой рост.',[[('⬆ Подать на повышение','promo')],[('📜 Правила повышения','section:promotion')],back('profile')])
+    if d=='achievements':
+        confirmed=contract_count_since_rank(p)
+        return await screen(bot,u,banner('ДОСТИЖЕНИЯ И ПОВЫШЕНИЯ')+'\n🎖 Уровень семьи: '+str(p['rank'])+' из 11\n'+(f'Подтверждённых контрактов на текущем уровне: {confirmed} (включая «Гоп-стоп»).' if confirmed is not None else 'Дата уровня не указана; смотри историю контрактов.')+'\n\nРуководство учитывает также другие семейные активности.',[[('⬆ Подать на повышение','promo')],[('📋 Мои контракты','mycontracts:0')],[('📜 Правила повышения','section:promotion')],back('profile')])
     if d=='promo':
         err=await eligible(bot,p)
         if err: return await screen(bot,u,err,[back('achievements')])
         if one("SELECT 1 FROM cases WHERE uid=? AND kind='promotion' AND status='pending'",(u,)): return await screen(bot,u,'Заявка уже рассматривается.',[back('achievements')])
-        return await begin_case(bot,u,state,'promotion',f'{name(p)}\nУровень {p["rank"]} → {p["rank"]+1}\nУсловия: {PROMOS[p["rank"]][1]}',rank=p['rank'])
-    if d=='reward': return await screen(bot,u,'Выбери выполненный контракт:',[[(f'{t} · {rub(a)}',f'contract:{i}')] for i,(t,a) in enumerate(CONTRACTS)]+[back('salary')])
+        confirmed=contract_count_since_rank(p)
+        return await begin_case(bot,u,state,'promotion',f'{name(p)}\nУровень {p["rank"]} → {p["rank"]+1}\nУсловия: {PROMOS[p["rank"]][1]}'+(f'\nКонтрактов подтверждено на момент подачи: {confirmed} (включая «Гоп-стоп»).' if confirmed is not None else ''),rank=p['rank'])
+    if d=='reward': return await screen(bot,u,'Выбери выполненный контракт:',[[(contract_label(t,a),f'contract:{i}')] for i,(t,a) in enumerate(CONTRACTS)]+[back('salary')])
     if parts[0]=='contract':
         idx=int(parts[1])
         if not 0<=idx<len(CONTRACTS): return await home(bot,u,state)
@@ -702,7 +766,9 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='salaryreport': return await screen(bot,u,'Еженедельные отчёты отменены. Отправляй отчёт сразу после контракта.',[[('Сдать контракт','reward')],back('salary')])
     if d in ('idea','referral'):
         k=d; prompts={'idea':'Опиши своё предложение.','referral':'Укажи ник и статик приглашённого участника.'}; return await form(bot,u,state,'case:'+k,prompts[k])
-    if d=='salary': return await screen(bot,u,banner('КОНТРАКТЫ И ВОЗНАГРАЖДЕНИЯ')+'\nОтчёт отправляется сразу после выполнения контракта.',[[('➕ Сдать контракт','reward')],[('💸 Мои выплаты','mypays'),('📂 Мои заявки','history')],[('📜 Расценки','section:payroll'),('🤝 Приглашение','referral')],back()])
+    if d=='salary': return await screen(bot,u,banner('КОНТРАКТЫ И ВОЗНАГРАЖДЕНИЯ')+'\nОтчёт отправляется сразу после выполнения контракта.',[[('➕ Сдать контракт','reward')],[('💸 Мои выплаты','mypays'),('📂 Мои контракты','mycontracts:0')],[('📜 Расценки','section:payroll'),('🤝 Приглашение','referral')],back()])
+    if parts[0]=='mycontracts': return await my_contracts(bot,u,int(parts[1]))
+    if parts[0]=='mycontract': return await my_contract_detail(bot,u,int(parts[1]),int(parts[2]))
     if d=='mypays' or parts[0]=='mypays':
         page=int(parts[1]) if len(parts)>1 else 0
         total=one('SELECT count(*) n FROM payouts WHERE uid=?',(u,))['n']; page=max(0,min(page,max(0,(total-1)//PAGE_SIZE)))
@@ -766,9 +832,9 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
     if d=='submit':
         if await state.get_state()!='proof' or not p: return await home(bot,u,state)
         x=await state.get_data(); k=x['kind']; photos=x['photos']; rnk=x.get('rank'); ref=x.get('ref')
-        if k=='reward' and (not x.get('targets') or any(not person(t['uid']) for t in x['targets'])):
+        if k in CONTRACT_KINDS and (not x.get('targets') or any(not person(t['uid']) for t in x['targets'])):
             await state.clear(); return await screen(bot,u,'Состав контракта изменился. Выбери участников заново.',[[('Сдать контракт','reward')],back('salary')])
-        if k in ('payment','reward','salary') or (k=='promotion' and rnk!=1):
+        if k in ('payment','reward','reward_unpaid','salary') or (k=='promotion' and rnk!=1):
             if not photos: return await proof_screen(bot,u,state)
         if k in ('appeal','delay') and not one("SELECT 1 FROM fines WHERE uid=? AND id=? AND status IN ('active','checking')",(u,ref)): return await screen(bot,u,'Штраф уже закрыт.',[back('fines')])
         if k=='appeal' and not one("SELECT 1 FROM fines WHERE id=? AND datetime(created,'+48 hours')>=CURRENT_TIMESTAMP",(ref,)): return await screen(bot,u,'Срок обжалования истёк.',[back('fines')])
@@ -781,7 +847,7 @@ async def cb(c:CallbackQuery,state:FSMContext,bot:Bot):
                 if k=='payment':
                     if not db.execute("UPDATE fines SET status='checking' WHERE id=? AND uid=? AND status='active'",(ref,u)).rowcount: return await screen(bot,u,'Штраф уже обрабатывается.',[back()])
                 cid=db.execute('INSERT INTO cases(uid,kind,body,photos,rank,ref) VALUES(?,?,?,?,?,?)',(u,k,x['body'],json.dumps(photos),rnk,ref)).lastrowid
-                if k=='reward':
+                if k in CONTRACT_KINDS:
                     for target in x.get('targets',[]): db.execute('INSERT INTO reward_split VALUES(?,?,?)',(cid,target['uid'],target['amount']))
         except sqlite3.IntegrityError: return await screen(bot,u,'Такая заявка уже на проверке.',[back()])
         await state.clear(); await screen(bot,u,f'✅ Заявка №{cid} отправлена руководству.',[[('📂 История заявок','history')],back(form_back('proof',x))]); await notice_case(bot,cid); return
@@ -1213,6 +1279,87 @@ async def roster(bot,u,text):
     roster_save(bot,u,' '.join(sorted(cur,key=lambda g:(int(g),g))),report,rows)
     await screen(bot,u,report,rows)
 
+# One shared anti-spam limit for the button and /all; no personal DMs to recipients.
+family_call_locks = {}
+family_call_last = {}
+family_call_user_last = {}
+FAMILY_CALL_USER_SECONDS = 60
+FAMILY_CALL_CHAT_SECONDS = 10
+
+def mention(uid,label):
+    return f'<a href="tg://user?id={int(uid)}">{escape(str(label)[:60])}</a>'
+
+async def call_family(bot,u,emergency=False,note='',thread_id=None):
+    chat=group()
+    if not chat: return 'Семейный чат не настроен.'
+    if not await in_group(bot,u): return 'Только для участников семейного чата.'
+    async with family_call_locks.setdefault((bot.id,chat),asyncio.Lock()):
+        key=(bot.id,chat); userkey=(bot.id,chat,u)
+        now_t=time.monotonic()
+        wait=max(family_call_last.get(key,-1e9)+FAMILY_CALL_CHAT_SECONDS,
+                 family_call_user_last.get(userkey,-1e9)+FAMILY_CALL_USER_SECONDS)-now_t
+        if wait>0: return f'Подожди ещё {int(wait)+1} сек. перед повторным вызовом.'
+        roster_observed_init()
+        candidates={int(r['uid']):name(r) for r in allrows('SELECT * FROM people')}
+        for r in allrows('SELECT uid,label FROM roster_observed WHERE chat=?',(chat,)):
+            candidates.setdefault(int(r['uid']),r['label'])
+        for uid in admins(): candidates.setdefault(int(uid),'Участник')
+        candidates.setdefault(u,'Участник')
+        try:
+            for a in await bot.get_chat_administrators(chat):
+                if not a.user.is_bot: candidates.setdefault(a.user.id,a.user.full_name)
+        except TelegramAPIError: pass
+        sem=asyncio.Semaphore(8)
+        async def confirmed(uid,label):
+            async with sem:
+                try:
+                    m=await bot.get_chat_member(chat,uid)
+                except TelegramAPIError: return None
+                if not is_member(m) or m.user.is_bot: return None
+                return uid, label if label and label!='Участник' else m.user.full_name
+        members=[m for m in await asyncio.gather(*(confirmed(uid,label) for uid,label in candidates.items())) if m]
+        caller=next((label for uid,label in members if uid==u),None)
+        if caller is None: return 'Не удалось подтвердить, что ты в семейном чате.'
+        others=[mention(uid,label) for uid,label in members if uid!=u]
+        if not others: return 'Не найдено других подтверждённых участников.'
+        title='🆘 <b>НУЖНА ПОМОЩЬ!</b>' if emergency else '📣 <b>ВНИМАНИЕ, СЕМЬЯ!</b>'
+        title+='\nВызвал: '+mention(u,caller)
+        if emergency: title+='\nОткликнитесь и свяжитесь с участником.'
+        if note.strip(): title+='\n\n'+escape(note.strip()[:250])
+        # HTML length and number of mention entities per message remain bounded.
+        delivered=0
+        for start in range(0,len(others),25):
+            chunk=others[start:start+25]
+            body=title+'\n\n'+' · '.join(chunk)
+            try:
+                kwargs={'message_thread_id':thread_id} if thread_id else {}
+                await bot.send_message(chat,body,parse_mode='HTML',**kwargs)
+                delivered+=len(chunk)
+                stamp=time.monotonic()
+                family_call_last[key]=family_call_user_last[userkey]=stamp
+            except TelegramAPIError as e:
+                log.warning('Вызов семьи: %s',details(e))
+                break
+        if not delivered: return 'Не удалось отправить вызов в чат. Проверь права бота.'
+        return f'Вызов отправлен. Отмечено: {delivered}'+(f' из {len(others)}.' if delivered<len(others) else '.')
+
+@router.message(F.chat.type.in_({'group','supergroup'}),Command('all'))
+async def all_group(m:Message,bot:Bot):
+    if m.chat.id!=group() or not m.from_user or m.from_user.is_bot or m.sender_chat: return
+    roster_observe(m.chat.id,m.from_user)
+    note=(m.text or '').split(maxsplit=1)
+    result=await call_family(bot,m.from_user.id,note=note[1] if len(note)>1 else '',thread_id=m.message_thread_id if m.is_topic_message else None)
+    if result.startswith('Вызов отправлен.'):
+        await drop(bot,m.chat.id,m.message_id)
+    else:
+        # Keep anti-spam feedback temporary; do not make members wait inside the handler.
+        msg=await safe(bot,m.chat.id,result)
+        if msg:
+            async def clear_feedback():
+                await asyncio.sleep(10)
+                await drop(bot,m.chat.id,msg.message_id)
+            asyncio.create_task(clear_feedback())
+
 @router.message(F.chat.type.in_({'group','supergroup'}),Command('del','kick'))
 async def legacy_group(m:Message,bot:Bot):
     if m.chat.id!=group() or not m.from_user or not admin(m.from_user.id): return
@@ -1375,13 +1522,13 @@ def contribution_data(days):
     # Count distinct cases per person, including teammates even if someone else submitted.
     data={}
     for r in allrows("""WITH participation AS (
-        SELECT cid,uid FROM reward_split UNION SELECT id,uid FROM cases WHERE kind='reward'
+        SELECT cid,uid FROM reward_split UNION SELECT id,uid FROM cases WHERE kind IN ('reward','reward_unpaid')
     ) SELECT x.uid,
         SUM(CASE WHEN c.status='approved' AND c.created>=? THEN 1 ELSE 0 END) AS approved,
         SUM(CASE WHEN c.status='pending' THEN 1 ELSE 0 END) AS pending,
         MAX(CASE WHEN c.status='approved' THEN c.created END) AS last,
         SUM(CASE WHEN c.status='approved' AND c.created>=? THEN coalesce(rs.amount,0) ELSE 0 END) AS amount
-      FROM participation x JOIN cases c ON c.id=x.cid AND c.kind='reward'
+      FROM participation x JOIN cases c ON c.id=x.cid AND c.kind IN ('reward','reward_unpaid')
       LEFT JOIN reward_split rs ON rs.cid=x.cid AND rs.uid=x.uid GROUP BY x.uid""",(lo,lo)):
         data[r['uid']]=dict(r)
     out=[]
@@ -1517,7 +1664,12 @@ async def main():
     task=None
     try:
         me=await bot.get_me(); log.info('SOKOLENOK %s · Запущен @%s · группа %s',BOT_VERSION,me.username,group()); await bot.delete_webhook(drop_pending_updates=False)
-        await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')]); task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
+        await bot.set_my_commands([BotCommand(command='start',description='Главное меню'),BotCommand(command='menu',description='Вернуться в меню'),BotCommand(command='cancel',description='Отменить действие'),BotCommand(command='joinlink',description='Ссылка на вступление')])
+        if group():
+            try:
+                await bot.set_my_commands([BotCommand(command='all',description='Позвать всю семью')],scope=BotCommandScopeChat(chat_id=group()))
+            except TelegramAPIError as e: log.warning('Команды семейного чата: %s',details(e))
+        task=asyncio.create_task(maintenance(bot)); await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
         if task:
             task.cancel(); await asyncio.gather(task,return_exceptions=True)
